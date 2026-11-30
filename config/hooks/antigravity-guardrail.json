@@ -1,0 +1,17 @@
+{
+  "godmode-guardrail": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|manage_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__HOME__/.local/bin/agent-guardrail",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

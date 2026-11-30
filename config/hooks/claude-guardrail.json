@@ -1,0 +1,10 @@
+{
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "hooks": [
+    {
+      "type": "command",
+      "command": "__HOME__/.local/bin/agent-guardrail",
+      "timeout": 10
+    }
+  ]
+}

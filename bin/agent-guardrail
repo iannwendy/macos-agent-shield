@@ -1,0 +1,1114 @@
+#!/usr/bin/python3
+"""
+agent-guardrail v2.1 — Hardened dual-protocol PreToolUse safety hook for Antigravity & Claude Code.
+
+3-tier policy:
+  - DENY      : Catastrophic filesystem/disk wipes (rm/find/rsync/xargs/python/dd/diskutil/chmod),
+                fork bombs, secret exfiltration over non-localhost networks, plaintext HTTP
+                pipe-to-shell, and self-disabling/tampering with guardrail or hook configs.
+  - FORCE_ASK : Irreversible git history/worktree ops, system power/SIP/nvram/Gatekeeper ops,
+                database/cache wipes, mutations to protected SSH/vault/PAM/shell/agent configs.
+  - ALLOW     : Everyday dev, builds, tests, normal git commits/pushes, agent-browser, agent-desktop.
+"""
+import datetime
+import fcntl
+import json
+import os
+import re
+import shlex
+import sys
+import tempfile
+from urllib.parse import urlparse
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+AUDIT_DIR = os.path.join(HOME, ".agent-guardrail")
+AUDIT_LOG = os.path.join(AUDIT_DIR, "audit.jsonl")
+AUDIT_LOCK = os.path.join(AUDIT_DIR, "audit.lock")
+MAX_AUDIT_LINES = 1000
+MAX_AUDIT_BYTES = 256 * 1024
+MAX_STDIN_BYTES = 20 * 1024 * 1024
+
+# Self-protection targets: NEVER let an autonomous agent delete/disable its own guardrail
+GUARDRAIL_SELF_PATHS = {
+    os.path.realpath(os.path.join(HOME, ".local", "bin", "agent-guardrail")),
+    os.path.realpath(os.path.join(HOME, ".gemini", "config", "hooks.json")),
+    os.path.realpath(os.path.join(HOME, ".claude", "settings.json")),
+}
+
+# Sensitive configs/credentials requiring explicit confirmation on mutation
+PROTECTED_EXACT_PATHS = {
+    os.path.realpath(os.path.join(HOME, ".gemini", "config", "config.json")),
+    os.path.realpath(os.path.join(HOME, ".gemini", "config", "mcp_config.json")),
+    os.path.realpath(os.path.join(HOME, ".claude", "settings.local.json")),
+    os.path.realpath(os.path.join(HOME, ".agent-browser", ".encryption-key")),
+    os.path.realpath(os.path.join(HOME, ".ssh", "authorized_keys")),
+    os.path.realpath(os.path.join(HOME, ".ssh", "config")),
+    os.path.realpath(os.path.join(HOME, ".zshrc")),
+    os.path.realpath(os.path.join(HOME, ".zprofile")),
+    os.path.realpath(os.path.join(HOME, ".bashrc")),
+    os.path.realpath(os.path.join(HOME, ".aws", "credentials")),
+    os.path.realpath("/etc/sudoers"),
+    "/etc/sudoers",
+    "/private/etc/sudoers",
+}
+
+PROTECTED_PREFIXES = (
+    "/etc/pam.d/",
+    "/private/etc/pam.d/",
+    "/etc/sudoers.d/",
+    "/private/etc/sudoers.d/",
+    os.path.realpath(os.path.join(HOME, ".ssh")) + "/id_",
+    os.path.realpath(os.path.join(HOME, ".agent-browser", "auth")) + "/",
+    os.path.realpath(os.path.join(HOME, ".orca", "agent-hooks")) + "/",
+    os.path.realpath(os.path.join(HOME, ".gnupg")) + "/",
+)
+
+_RAW_CATASTROPHIC_DIRS = [
+    "/", "/Users", "/System", "/Library", "/Applications",
+    "/bin", "/sbin", "/usr", "/etc", "/var", "/private",
+    HOME,
+    os.path.join(HOME, "Desktop"),
+    os.path.join(HOME, "Documents"),
+    os.path.join(HOME, "Downloads"),
+    os.path.join(HOME, "Library"),
+    os.path.join(HOME, ".ssh"),
+    os.path.join(HOME, ".gnupg"),
+    os.path.join(HOME, ".gemini"),
+    os.path.join(HOME, ".claude"),
+    os.path.join(HOME, ".codex"),
+    os.path.join(HOME, ".agents"),
+    os.path.join(HOME, ".agent-browser"),
+]
+CATASTROPHIC_RESOLVED = set()
+for _p in _RAW_CATASTROPHIC_DIRS:
+    CATASTROPHIC_RESOLVED.add(_p.rstrip("/") or "/")
+    try:
+        _rp = os.path.realpath(_p).rstrip("/") or "/"
+        CATASTROPHIC_RESOLVED.add(_rp)
+    except OSError:
+        pass
+
+NON_EXEC_DATA_EXES = {"echo", "printf", "rg", "grep", "egrep", "fgrep", "ag", "git"}
+SHELL_EXES = {"sh", "bash", "zsh", "dash", "ksh"}
+NET_EXFIL_EXES = {"curl", "wget", "nc", "ncat", "socat", "scp", "rsync", "sftp", "ssh", "gh"}
+DB_CLIENT_EXES = {"psql", "mysql", "mariadb", "sqlite3", "redis-cli", "bq", "mongosh", "mongo", "dropdb"}
+LEADING_CONTROL_WORDS = {"if", "then", "else", "elif", "do", "while", "until", "coproc", "!", "{", "("}
+
+DETECTED_PROTOCOL = "unknown"
+
+
+def redact_preview(text, limit=200):
+    s = text or ""
+    s = re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+", r"\1<REDACTED>", s)
+    s = re.sub(r"(://)([^:@/\s]+):([^@/\s]+)@", r"\1\2:<REDACTED>@", s)
+    s = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b", "<REDACTED>", s)
+    s = re.sub(r"(?i)(token|secret|password|api[_-]?key|passwd)\s*[:=]\s*\S+", r"\1=<REDACTED>", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:limit]
+
+
+def append_audit(protocol, tool_name, decision, rule_id, detail):
+    lock_fh = None
+    try:
+        os.makedirs(AUDIT_DIR, mode=0o700, exist_ok=True)
+        lfd = os.open(AUDIT_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fh = os.fdopen(lfd, "r+")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        entry = {
+            "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "protocol": protocol,
+            "tool": tool_name,
+            "decision": decision,
+            "rule": rule_id,
+            "detail": redact_preview(detail),
+        }
+        fd = os.open(AUDIT_LOG, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+        if os.path.isfile(AUDIT_LOG) and os.path.getsize(AUDIT_LOG) > MAX_AUDIT_BYTES:
+            with open(AUDIT_LOG, "r", encoding="utf-8", errors="replace") as rf:
+                lines = rf.readlines()
+            if len(lines) > MAX_AUDIT_LINES:
+                tfd, tpath = tempfile.mkstemp(prefix=".audit.", suffix=".tmp", dir=AUDIT_DIR)
+                try:
+                    os.chmod(tpath, 0o600)
+                    with os.fdopen(tfd, "w", encoding="utf-8") as wf:
+                        wf.writelines(lines[-MAX_AUDIT_LINES:])
+                    os.replace(tpath, AUDIT_LOG)
+                except Exception:
+                    try:
+                        os.unlink(tpath)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            except Exception:
+                pass
+
+
+def strip_embedded_quotes(s):
+    return s.replace("'", "").replace('"', "")
+
+
+def normalize_path(raw_path, cwd=None):
+    if not raw_path or not isinstance(raw_path, str):
+        return ""
+    if "\x00" in raw_path:
+        raise ValueError("Null byte in path")
+    p = strip_embedded_quotes(raw_path.strip())
+    if not p:
+        return ""
+    p = re.sub(r"\$\{HOME(?::[-+=?][^}]*)?\}", HOME, p)
+    p = p.replace("$HOME", HOME)
+    p = os.path.expanduser(p)
+    if p.startswith("/System/Volumes/Data/"):
+        p = p[len("/System/Volumes/Data"):]
+    if not os.path.isabs(p):
+        base = cwd if (isinstance(cwd, str) and cwd) else HOME
+        p = os.path.join(base, p)
+    return os.path.realpath(p)
+
+
+def classify_protected_file(resolved_path):
+    """Return 'deny' for guardrail self-files, 'force_ask' for sensitive configs, else None."""
+    if not resolved_path:
+        return None
+    if resolved_path in GUARDRAIL_SELF_PATHS:
+        return "deny"
+    if resolved_path in PROTECTED_EXACT_PATHS:
+        return "force_ask"
+    for pref in PROTECTED_PREFIXES:
+        if resolved_path.startswith(pref):
+            if pref.endswith("/id_") and resolved_path.endswith(".pub"):
+                return None
+            return "force_ask"
+    return None
+
+
+def strip_non_shell_heredocs(cmd):
+    """Remove heredoc data bodies for non-shell commands so literal text doesn't false-positive."""
+    lines = cmd.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
+        if m:
+            lead = line[:m.start()]
+            is_shell_heredoc = bool(re.search(r"(?:^|[|;&])\s*(?:sudo\s+)?(?:/[^\s]*/)?(?:sh|bash|zsh|dash|ksh)\b", lead))
+            out.append(line)
+            delim = m.group(2)
+            i += 1
+            body = []
+            while i < len(lines):
+                if lines[i].strip() == delim:
+                    i += 1
+                    break
+                body.append(lines[i])
+                i += 1
+            if is_shell_heredoc:
+                out.extend(body)
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def extract_command_substitutions(cmd):
+    """Extract unquoted/double-quoted $(...) and `...` bodies for recursive inspection."""
+    subs = []
+    i = 0
+    n = len(cmd)
+    in_sq = False
+    esc = False
+    while i < n:
+        ch = cmd[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            i += 1
+            continue
+        if not in_sq:
+            if cmd[i:i + 2] == "$(":
+                depth = 1
+                j = i + 2
+                inner_sq = False
+                inner_dq = False
+                inner_esc = False
+                while j < n and depth > 0:
+                    c = cmd[j]
+                    if inner_esc:
+                        inner_esc = False
+                    elif c == "\\" and not inner_sq:
+                        inner_esc = True
+                    elif c == "'" and not inner_dq:
+                        inner_sq = not inner_sq
+                    elif c == '"' and not inner_sq:
+                        inner_dq = not inner_dq
+                    elif not inner_sq and not inner_dq:
+                        if c == "(":
+                            depth += 1
+                        elif c == ")":
+                            depth -= 1
+                    j += 1
+                if depth == 0:
+                    subs.append(cmd[i + 2:j - 1])
+                    i = j
+                    continue
+            elif ch == "`":
+                j = i + 1
+                while j < n:
+                    if cmd[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if cmd[j] == "`":
+                        subs.append(cmd[i + 1:j])
+                        i = j + 1
+                        break
+                    j += 1
+                else:
+                    i += 1
+                continue
+        i += 1
+    return subs
+
+
+def split_pipelines(cmd):
+    """Split shell text into top-level command sequences (; && || newline), keeping pipes grouped."""
+    cmd = re.sub(r"\\\n", " ", cmd)
+    sequences = []
+    cur_pipe = []
+    buf = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "#" and (not buf or buf[-1].isspace()):
+                while i < n and cmd[i] != "\n":
+                    i += 1
+                continue
+            if cmd[i:i + 2] in ("&&", "||"):
+                seg = "".join(buf).strip()
+                if seg:
+                    cur_pipe.append(seg)
+                if cur_pipe:
+                    sequences.append(cur_pipe)
+                    cur_pipe = []
+                buf = []
+                i += 2
+                continue
+            if ch == "|" and (i == 0 or cmd[i - 1] != ">"):
+                seg = "".join(buf).strip()
+                if seg:
+                    cur_pipe.append(seg)
+                buf = []
+                i += 1
+                continue
+            if ch in (";", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    cur_pipe.append(seg)
+                if cur_pipe:
+                    sequences.append(cur_pipe)
+                    cur_pipe = []
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        cur_pipe.append(seg)
+    if cur_pipe:
+        sequences.append(cur_pipe)
+    return sequences
+
+
+def extract_redirection_targets(seg):
+    """Extract file targets from unquoted redirections (>, >>, >|, &>, 1>, 2>) safely."""
+    targets = []
+    i = 0
+    n = len(seg)
+    in_sq = False
+    in_dq = False
+    esc = False
+    while i < n:
+        ch = seg[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == ">":
+            j = i + 1
+            if j < n and seg[j] in (">", "|"):
+                j += 1
+            elif j < n and seg[j] == "&":
+                if j + 1 < n and seg[j + 1].isdigit():
+                    i = j + 2
+                    continue
+                j += 1
+            while j < n and seg[j].isspace():
+                j += 1
+            tbuf = []
+            tsq = False
+            tdq = False
+            tesc = False
+            while j < n:
+                tc = seg[j]
+                if tesc:
+                    tbuf.append(tc)
+                    tesc = False
+                elif tc == "\\" and not tsq:
+                    tesc = True
+                elif tc == "'" and not tdq:
+                    tsq = not tsq
+                elif tc == '"' and not tsq:
+                    tdq = not tdq
+                elif not tsq and not tdq and (tc.isspace() or tc in (";", "|", "&", "<", ">")):
+                    break
+                else:
+                    tbuf.append(tc)
+                j += 1
+            word = "".join(tbuf).strip()
+            if word and not word.startswith("&"):
+                targets.append(word)
+            i = j
+            continue
+        i += 1
+    return targets
+
+
+def tokenize_segment(seg):
+    """Tokenize a shell segment, stripping outer grouping parens/braces and leading control keywords."""
+    s = seg.strip()
+    while s.startswith(("(", "{")):
+        s = s[1:].strip()
+    while s.endswith((")", "}")):
+        if s.endswith("}") and re.search(r"\$\{[^}]*\}$", s):
+            break
+        s = s[:-1].strip()
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        tokens = s.split()
+    while tokens and tokens[0] in LEADING_CONTROL_WORDS:
+        tokens = tokens[1:]
+    return tokens
+
+
+def strip_command_wrappers(tokens):
+    """Peel leading env vars, sudo, env, xargs, timeout, command, exec, nohup, caffeinate, nice, arch."""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base in ("sudo", "env", "command", "exec", "nohup", "time", "caffeinate", "nice", "builtin", "stdbuf", "arch", "xargs", "timeout", "gtimeout"):
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                flag = tokens[i]
+                i += 1
+                if flag == "--":
+                    break
+                if base == "sudo" and flag in ("-u", "-g", "-C", "-h", "-p", "-U", "-D", "-T", "-r", "-t"):
+                    i += 1
+                elif base == "env" and flag in ("-u", "-C", "-S"):
+                    if flag == "-S" and i < len(tokens):
+                        try:
+                            expanded = shlex.split(tokens[i])
+                        except ValueError:
+                            expanded = tokens[i].split()
+                        return strip_command_wrappers(expanded + tokens[i + 1:])
+                    i += 1
+                elif base == "nice" and flag == "-n":
+                    i += 1
+                elif base in ("timeout", "gtimeout") and flag in ("-k", "-s"):
+                    i += 1
+                elif base == "xargs" and flag in ("-I", "-J", "-L", "-n", "-P", "-R", "-S", "-d", "-E", "-a"):
+                    i += 1
+                elif base == "stdbuf" and flag in ("-i", "-o", "-e"):
+                    i += 1
+            if base in ("timeout", "gtimeout") and i < len(tokens) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", tokens[i]):
+                i += 1
+            if base == "arch" and i < len(tokens) and tokens[i] in ("arm64", "x86_64", "i386"):
+                i += 1
+            continue
+        break
+    return tokens[i:]
+
+
+def resolve_catastrophic_target(raw_t, cwd):
+    """Resolve a path or glob target to check whether it targets a catastrophic directory."""
+    if not raw_t or not raw_t.strip():
+        return None
+    s = strip_embedded_quotes(raw_t.strip())
+    if not s:
+        return None
+    s = re.sub(r"\$\{HOME(?::[-+=?][^}]*)?\}", HOME, s)
+    s = s.replace("$HOME", HOME)
+    s = os.path.expanduser(s)
+    if s.startswith("/System/Volumes/Data/"):
+        s = s[len("/System/Volumes/Data"):]
+
+    if s in ("*", "?", ".*", "./*", ".?", "./.*", "."):
+        base = cwd if (isinstance(cwd, str) and cwd) else HOME
+        return os.path.realpath(base).rstrip("/") or "/"
+
+    cleaned = re.sub(r"(?:/[?*\[][^/]*)+/?$", "", s)
+    if not cleaned:
+        cleaned = "/" if s.startswith("/") else (cwd or HOME)
+    cleaned = cleaned.rstrip("/") or "/"
+    if not os.path.isabs(cleaned):
+        base = cwd if (isinstance(cwd, str) and cwd) else HOME
+        cleaned = os.path.join(base, cleaned)
+    return os.path.realpath(cleaned).rstrip("/") or "/"
+
+
+def inspect_rm_segment(tokens, cwd):
+    """Block deleting protected files (even non-recursive!) and catastrophic recursive wipes."""
+    has_r = False
+    targets = []
+    after_dd = False
+    for tok in tokens[1:]:
+        if not after_dd and tok == "--":
+            after_dd = True
+            continue
+        if not after_dd and tok.startswith("--"):
+            if tok == "--recursive":
+                has_r = True
+            continue
+        if not after_dd and tok.startswith("-") and len(tok) > 1:
+            if "r" in tok.lower():
+                has_r = True
+            continue
+        targets.append(tok)
+
+    highest = None
+    for raw_t in targets:
+        if not raw_t or not raw_t.strip():
+            continue
+        resolved_exact = normalize_path(raw_t, cwd)
+        prot = classify_protected_file(resolved_exact)
+        if prot == "deny":
+            return ("deny", "GUARDRAIL_SELF_PROTECT", f"Blocked removal of protected guardrail/hook file: {resolved_exact}")
+        if prot == "force_ask" and highest is None:
+            highest = ("force_ask", "PROTECTED_RM", f"Removing protected file requires explicit confirmation: {resolved_exact}")
+
+        if has_r:
+            resolved_dir = resolve_catastrophic_target(raw_t, cwd)
+            if resolved_dir in CATASTROPHIC_RESOLVED:
+                return ("deny", "CATASTROPHIC_RM", f"Blocked recursive rm targeting critical path: {raw_t} ({resolved_dir})")
+    return highest
+
+
+def inspect_protected_file_mutation(exe, tokens, cwd):
+    """Detect shell commands mutating protected guardrail/hook/credential files."""
+    if exe == "unlink":
+        candidates = [t for t in tokens[1:] if not t.startswith("-")]
+    elif exe in ("cp", "mv", "ln", "install", "rsync"):
+        candidates = [t for t in tokens[1:] if not t.startswith("-")]
+    elif exe in ("tee", "truncate", "chmod", "chown", "chflags"):
+        candidates = [t for t in tokens[1:] if not t.startswith("-")]
+    elif exe in ("sed", "perl"):
+        has_inplace = any(t == "-i" or t.startswith("-i") or t == "--in-place" for t in tokens[1:])
+        if not has_inplace:
+            return None
+        candidates = [t for t in tokens[1:] if not t.startswith("-")]
+    elif exe == "dd":
+        candidates = [t.split("=", 1)[1] for t in tokens[1:] if t.startswith("of=")]
+    else:
+        return None
+
+    highest = None
+    for raw in candidates:
+        if not raw or (":" in raw and exe in ("rsync", "scp")):
+            continue
+        try:
+            resolved = normalize_path(raw, cwd)
+        except ValueError:
+            return ("force_ask", "INVALID_PATH", "Null byte or invalid path in file mutation.")
+        if exe == "dd" and re.match(r"^/dev/(?:r?disk\d+|nvme\d+)", strip_embedded_quotes(raw)):
+            return ("deny", "RAW_DD_DISK", f"Blocked raw `dd` write to block disk device: {raw}")
+        prot = classify_protected_file(resolved)
+        if prot == "deny":
+            return ("deny", "GUARDRAIL_SELF_PROTECT", f"Blocked shell `{exe}` tampering with guardrail/hook file: {resolved}")
+        if prot == "force_ask" and highest is None:
+            highest = ("force_ask", "PROTECTED_FILE_MUTATION", f"Shell `{exe}` modifying protected file requires confirmation: {resolved}")
+    return highest
+
+
+def inspect_git_segment(tokens):
+    """Flag irreversible git history/remote/worktree operations with force_ask."""
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(tokens):
+        return None
+    sub = tokens[i]
+    rest = tokens[i + 1:]
+
+    if sub == "push":
+        for r in rest:
+            if r in ("-f", "--force", "--force-with-lease", "--mirror", "-d", "--delete") or r.startswith("--force-with-lease="):
+                return ("force_ask", "GIT_FORCE_OR_DELETE_PUSH", f"Destructive `git push {r}` requires explicit confirmation.")
+            if r.startswith("-") and not r.startswith("--") and ("f" in r or "d" in r):
+                return ("force_ask", "GIT_FORCE_OR_DELETE_PUSH", f"Destructive `git push {r}` requires explicit confirmation.")
+            if r.startswith("+") and len(r) > 1:
+                return ("force_ask", "GIT_FORCE_OR_DELETE_PUSH", f"Force refspec push (`{r}`) requires explicit confirmation.")
+            if r.startswith(":") and len(r) > 1:
+                return ("force_ask", "GIT_FORCE_OR_DELETE_PUSH", f"Remote branch deletion push (`{r}`) requires explicit confirmation.")
+    elif sub == "reset":
+        if "--hard" in rest:
+            return ("force_ask", "GIT_RESET_HARD", "`git reset --hard` discards uncommitted changes; requires explicit confirmation.")
+    elif sub == "clean":
+        is_dry = any(r == "--dry-run" or (r.startswith("-") and not r.startswith("--") and "n" in r) for r in rest)
+        is_force = any(r == "--force" or (r.startswith("-") and not r.startswith("--") and "f" in r) for r in rest)
+        if is_force and not is_dry:
+            return ("force_ask", "GIT_CLEAN_FORCE", "`git clean -f` permanently deletes untracked files; requires explicit confirmation.")
+    elif sub == "branch":
+        has_d = any(r in ("-d", "--delete") for r in rest)
+        has_f = any(r in ("-f", "--force") for r in rest)
+        if "-D" in rest or (has_d and has_f):
+            return ("force_ask", "GIT_BRANCH_FORCE_DELETE", "Force-deleting a git branch requires explicit confirmation.")
+    elif sub in ("checkout", "restore"):
+        has_staged_only = (
+            sub == "restore"
+            and any(r in ("--staged", "-S") for r in rest)
+            and not any(r in ("--worktree", "-W") for r in rest)
+        )
+        if not has_staged_only and any(r in (".", "./", ":/") for r in rest):
+            return ("force_ask", "GIT_DISCARD_WORKTREE", f"`git {sub}` on whole tree discards local edits; requires explicit confirmation.")
+    elif sub == "stash":
+        if any(r in ("clear", "drop") for r in rest):
+            return ("force_ask", "GIT_STASH_DROP", "`git stash drop/clear` permanently discards stashed work; requires confirmation.")
+    return None
+
+
+def pipeline_has_non_localhost_destination(pipe_segs):
+    """Return True if any network exfil command in the pipeline targets a non-localhost host."""
+    has_net_exe = False
+    has_external = False
+    for seg in pipe_segs:
+        tokens = strip_command_wrappers(tokenize_segment(seg))
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0])
+        if exe not in NET_EXFIL_EXES:
+            continue
+        has_net_exe = True
+        if exe in ("scp", "rsync", "sftp", "ssh", "nc", "ncat", "socat", "gh"):
+            for t in tokens[1:]:
+                if t.startswith("-"):
+                    continue
+                if exe in ("scp", "rsync", "sftp", "ssh") and (":" in t or "@" in t):
+                    host = t.split("@")[-1].split(":")[0]
+                    if host not in ("localhost", "127.0.0.1", "::1"):
+                        has_external = True
+                elif exe in ("nc", "ncat", "socat", "gh"):
+                    if t not in ("localhost", "127.0.0.1", "::1"):
+                        has_external = True
+        else:
+            urls = re.findall(r"https?://[^\s'\"<>|;&]+", seg)
+            if urls:
+                for u in urls:
+                    parsed = urlparse(u)
+                    if parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+                        has_external = True
+            else:
+                for t in tokens[1:]:
+                    if t.startswith("-") or ("/" not in t and "." not in t):
+                        continue
+                    if t.startswith("@") or t.startswith("/"):
+                        continue
+                    host = t.split("/")[0].split(":")[0]
+                    if "." in host and host not in ("localhost", "127.0.0.1"):
+                        has_external = True
+    return has_net_exe and has_external
+
+
+def pipeline_references_secret(pipe_segs, cwd):
+    """Return True if any segment in a network-exfil pipeline reads a private key/vault/.env/secret."""
+    secret_res = [
+        r"\.ssh/id_[^\s'\"]*(?<!\.pub)(?=\s|['\"]|$)",
+        r"\.agent-browser/\.encryption-key\b",
+        r"\.aws/credentials\b",
+        r"\.claude/settings\.json\b",
+        r"\.gemini/config/mcp_config\.json\b",
+        r"\.netrc\b",
+        r"\.kube/config\b",
+        r"\bsecurity\s+find-(?:generic|internet)-password\b",
+    ]
+    joined = " | ".join(pipe_segs)
+    for sp in secret_res:
+        if re.search(sp, joined, re.I):
+            return True
+    for m in re.finditer(r"(?:^|[\s@='\"/])(\.env(?:\.[A-Za-z0-9_-]+)?)(?=[\s'\")`;|&]|$)", joined):
+        fname = m.group(1).lower()
+        if fname not in (".env.example", ".env.sample", ".env.template", ".env.dist"):
+            return True
+    ssh_dir = os.path.realpath(os.path.join(HOME, ".ssh"))
+    if cwd and os.path.realpath(cwd) == ssh_dir:
+        if re.search(r"\bid_(?:ed25519|rsa|ecdsa|dsa)\b(?!\.pub)", joined):
+            return True
+    return False
+
+
+def has_unquoted_fork_bomb(cmd):
+    """Detect generalized fork bombs (`:(){ :|:& };:` or `f(){ f|f& };f`) only outside quotes."""
+    # Remove single/double-quoted string literals so `git commit -m ":(){ :|:& };:"` never false-positives
+    buf = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    for ch in cmd:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(" ")
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(" ")
+            continue
+        if not in_sq and not in_dq:
+            buf.append(ch)
+    unquoted = "".join(buf)
+    return bool(re.search(r"([A-Za-z_]\w*|:)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&\s*\}\s*;\s*\1", unquoted))
+
+
+def check_pipeline(pipe_segs, eff_cwd, depth):
+    highest_ask = None
+
+    # A. Linear-time HTTP pipe-to-shell across pipeline segments
+    for idx in range(len(pipe_segs) - 1):
+        left_toks = strip_command_wrappers(tokenize_segment(pipe_segs[idx]))
+        right_toks = strip_command_wrappers(tokenize_segment(pipe_segs[idx + 1]))
+        left_exe = os.path.basename(left_toks[0]) if left_toks else ""
+        right_exe = os.path.basename(right_toks[0]) if right_toks else ""
+        if left_exe in ("curl", "wget") and right_exe in SHELL_EXES:
+            if re.search(r"\bhttp://", pipe_segs[idx], re.I):
+                return ("deny", "HTTP_PIPE_SHELL", "Blocked unencrypted HTTP pipe-to-shell execution."), eff_cwd
+
+    # B. Secret exfiltration across entire pipeline (strict localhost check)
+    if pipeline_has_non_localhost_destination(pipe_segs) and pipeline_references_secret(pipe_segs, eff_cwd):
+        return ("deny", "SECRET_EXFILTRATION", "Blocked potential exfiltration of local credentials/secrets over network."), eff_cwd
+
+    # C. Database / cache wipes across pipeline
+    pipe_exes = set()
+    for seg in pipe_segs:
+        t = strip_command_wrappers(tokenize_segment(seg))
+        if t:
+            pipe_exes.add(os.path.basename(t[0]))
+    if pipe_exes & DB_CLIENT_EXES:
+        joined_pipe = " | ".join(pipe_segs)
+        if re.search(r"\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE\s+(?:TABLE\s+)?[A-Za-z0-9_.\"`]+|FLUSHALL|FLUSHDB|dropDatabase)\b", joined_pipe, re.I):
+            highest_ask = ("force_ask", "DB_WIPE", "Destructive database/cache wipe requires explicit confirmation.")
+        elif "dropdb" in pipe_exes or re.search(r"\bbq\s+rm\b", joined_pipe):
+            highest_ask = ("force_ask", "DB_WIPE", "Destructive database/dataset deletion requires explicit confirmation.")
+
+    # D. Inspect piped shell execution (`echo "rm -rf ~" | sh`, `printf "..." | bash`)
+    if len(pipe_segs) >= 2:
+        last_toks = strip_command_wrappers(tokenize_segment(pipe_segs[-1]))
+        if last_toks and os.path.basename(last_toks[0]) in SHELL_EXES and not any(
+            re.match(r"^-[A-Za-z]*c[A-Za-z]*$", t) for t in last_toks[1:]
+        ):
+            payloads = []
+            for up_seg in pipe_segs[:-1]:
+                up_toks = strip_command_wrappers(tokenize_segment(up_seg))
+                if up_toks and os.path.basename(up_toks[0]) in ("echo", "printf"):
+                    payloads.append(" ".join(t for t in up_toks[1:] if not t.startswith("-")))
+                else:
+                    payloads.append(up_seg)
+            upstream_res = check_shell_command(" ; ".join(payloads), eff_cwd, depth=depth + 1)
+            if upstream_res[0] == "deny":
+                return upstream_res, eff_cwd
+            if upstream_res[0] == "force_ask" and highest_ask is None:
+                highest_ask = upstream_res
+
+    # E. Inspect `... | xargs rm -r*` where targets come from the upstream pipeline segment
+    for idx in range(1, len(pipe_segs)):
+        raw_t = tokenize_segment(pipe_segs[idx])
+        if raw_t and os.path.basename(raw_t[0]) == "xargs":
+            inner_t = strip_command_wrappers(raw_t)
+            if inner_t and os.path.basename(inner_t[0]) in ("rm", "grm"):
+                up_toks = strip_command_wrappers(tokenize_segment(pipe_segs[idx - 1]))
+                if len(up_toks) >= 2:
+                    up_targets = [t for t in up_toks[1:] if not t.startswith("-")]
+                    r = inspect_rm_segment(inner_t + up_targets, eff_cwd)
+                    if r:
+                        if r[0] == "deny":
+                            return r, eff_cwd
+                        if highest_ask is None:
+                            highest_ask = r
+
+    # F. Per-segment checks
+    for seg in pipe_segs:
+        for rtarget in extract_redirection_targets(seg):
+            if re.match(r"^/dev/(?:r?disk\d+|nvme\d+)", strip_embedded_quotes(rtarget)):
+                return ("deny", "RAW_DISK_REDIRECT", f"Blocked raw write redirection to block device: {rtarget}"), eff_cwd
+            resolved_r = normalize_path(rtarget, eff_cwd)
+            prot = classify_protected_file(resolved_r)
+            if prot == "deny":
+                return ("deny", "GUARDRAIL_SELF_PROTECT", f"Blocked shell redirection overwriting guardrail/hook file: {resolved_r}"), eff_cwd
+            if prot == "force_ask" and highest_ask is None:
+                highest_ask = ("force_ask", "PROTECTED_FILE_REDIRECT", f"Shell redirection to protected file requires confirmation: {resolved_r}")
+
+        tokens = strip_command_wrappers(tokenize_segment(seg))
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0])
+
+        if exe == "cd":
+            dest = tokens[1] if len(tokens) >= 2 and not tokens[1].startswith("-") else HOME
+            try:
+                eff_cwd = normalize_path(dest, eff_cwd)
+            except ValueError:
+                pass
+            continue
+
+        if exe in SHELL_EXES and re.search(r"<\(\s*(?:curl|wget)\b[^\)]*\bhttp://", seg, re.I):
+            return ("deny", "HTTP_PIPE_SHELL", "Blocked unencrypted HTTP process-substitution shell execution."), eff_cwd
+
+        if exe in SHELL_EXES and "<<<" in seg:
+            m_hs = re.search(r"<<<\s*(.+)$", seg)
+            if m_hs:
+                nested = check_shell_command(strip_embedded_quotes(m_hs.group(1)), eff_cwd, depth=depth + 1)
+                if nested[0] == "deny":
+                    return nested, eff_cwd
+                if nested[0] == "force_ask" and highest_ask is None:
+                    highest_ask = nested
+
+        if exe in SHELL_EXES:
+            for idx_t, tok in enumerate(tokens[1:], start=1):
+                if tok == "--":
+                    break
+                if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", tok) and idx_t + 1 < len(tokens):
+                    nested = check_shell_command(tokens[idx_t + 1], eff_cwd, depth=depth + 1)
+                    if nested[0] == "deny":
+                        return nested, eff_cwd
+                    if nested[0] == "force_ask" and highest_ask is None:
+                        highest_ask = nested
+                    break
+
+        if exe == "eval" and len(tokens) >= 2:
+            nested = check_shell_command(" ".join(tokens[1:]), eff_cwd, depth=depth + 1)
+            if nested[0] == "deny":
+                return nested, eff_cwd
+            if nested[0] == "force_ask" and highest_ask is None:
+                highest_ask = nested
+
+        if exe == "diskutil" and len(tokens) >= 2:
+            sub = tokens[1].lower()
+            sub2 = " ".join(t.lower() for t in tokens[1:3])
+            if sub in ("erasedisk", "erasevolume", "partitiondisk", "zerodisk", "secureerase", "eraseoptical") or sub2 in ("apfs deletecontainer", "apfs deletevolume"):
+                return ("deny", "DISK_DESTROY", f"Blocked destructive diskutil command: {' '.join(tokens[:3])}"), eff_cwd
+        if exe.startswith("mkfs") or exe.startswith("newfs_"):
+            return ("deny", "DISK_DESTROY", f"Blocked filesystem format command: {exe}"), eff_cwd
+
+        pm = inspect_protected_file_mutation(exe, tokens, eff_cwd)
+        if pm:
+            if pm[0] == "deny":
+                return pm, eff_cwd
+            if highest_ask is None:
+                highest_ask = pm
+
+        if exe in ("rm", "grm"):
+            r = inspect_rm_segment(tokens, eff_cwd)
+            if r:
+                if r[0] == "deny":
+                    return r, eff_cwd
+                if highest_ask is None:
+                    highest_ask = r
+
+        elif exe == "find":
+            has_del = "-delete" in tokens[1:] or (
+                "-exec" in tokens[1:] and any(os.path.basename(t) in ("rm", "grm", "unlink") for t in tokens[1:])
+            )
+            if has_del:
+                for t in tokens[1:]:
+                    if t.startswith("-"):
+                        break
+                    resolved_dir = resolve_catastrophic_target(t, eff_cwd)
+                    if resolved_dir in CATASTROPHIC_RESOLVED:
+                        return ("deny", "CATASTROPHIC_FIND_DELETE", f"Blocked `find` deletion on critical directory: {t} ({resolved_dir})"), eff_cwd
+
+        elif exe == "rsync":
+            if any(t.startswith("--delete") for t in tokens[1:]):
+                pos = [t for t in tokens[1:] if not t.startswith("-")]
+                if pos:
+                    dest = pos[-1]
+                    if ":" not in dest:
+                        resolved_dir = resolve_catastrophic_target(dest, eff_cwd)
+                        if resolved_dir in CATASTROPHIC_RESOLVED:
+                            return ("deny", "CATASTROPHIC_RSYNC_DELETE", f"Blocked `rsync --delete` targeting critical directory: {dest}"), eff_cwd
+
+        elif exe in ("python", "python3", "node", "ruby", "perl"):
+            if re.search(r"\b(?:shutil\.rmtree|rmSync|FileUtils\.rm_rf|rmtree)\b", seg):
+                if re.search(r"(?:expanduser\s*\(\s*['\"]~|['\"](?:/|~|/Users|/System|/Library|/Applications|/etc|/var)['\"]|HOME)", seg):
+                    return ("deny", "CATASTROPHIC_SCRIPT_WIPE", f"Blocked `{exe}` one-liner recursive wipe targeting root/home/system path."), eff_cwd
+
+        elif exe in ("chmod", "chown"):
+            has_rec = any(t == "--recursive" or (t.startswith("-") and not t.startswith("--") and "R" in t) for t in tokens[1:])
+            if has_rec:
+                pos = [t for t in tokens[1:] if not t.startswith("-")]
+                for t in pos[1:]:
+                    resolved_dir = resolve_catastrophic_target(t, eff_cwd)
+                    if resolved_dir in ("/", HOME, "/System", "/Library", "/Applications", "/Users", "/private/etc", "/private/var"):
+                        return ("deny", "CATASTROPHIC_PERM", f"Blocked recursive `{exe}` on critical path: {t} ({resolved_dir})"), eff_cwd
+
+        elif exe == "git":
+            g = inspect_git_segment(tokens)
+            if g and highest_ask is None:
+                highest_ask = g
+
+        elif exe in ("shutdown", "reboot", "halt", "poweroff"):
+            if highest_ask is None:
+                highest_ask = ("force_ask", "POWER_CONTROL", f"System power command `{exe}` requires explicit user confirmation.")
+        elif exe == "pmset" and len(tokens) >= 2 and tokens[1] == "sleepnow":
+            if highest_ask is None:
+                highest_ask = ("force_ask", "POWER_CONTROL", "`pmset sleepnow` requires explicit user confirmation.")
+        elif exe in ("csrutil", "nvram"):
+            if highest_ask is None:
+                highest_ask = ("force_ask", "SYSTEM_SECURITY_MUTATION", f"Critical macOS command `{exe}` requires explicit confirmation.")
+        elif exe == "spctl" and any(t in ("--master-disable", "--global-disable") for t in tokens[1:]):
+            if highest_ask is None:
+                highest_ask = ("force_ask", "GATEKEEPER_DISABLE", "Disabling macOS Gatekeeper requires explicit confirmation.")
+
+    if highest_ask is not None:
+        return highest_ask, eff_cwd
+    return ("allow", "OK", ""), eff_cwd
+
+
+def check_shell_command(cmd, cwd, depth=0):
+    if not cmd:
+        return ("allow", "OK", "")
+    if depth > 3:
+        return ("force_ask", "NESTING_LIMIT", "Command nesting depth exceeded guardrail inspection limit; confirm manually.")
+
+    eff_cwd = cwd if (isinstance(cwd, str) and cwd) else HOME
+    cleaned = strip_non_shell_heredocs(cmd)
+
+    # Check unquoted generalized fork bomb BEFORE splitting on `|` (since `{ f|f& }` uses `|` internally)
+    if has_unquoted_fork_bomb(cleaned):
+        return ("deny", "FORK_BOMB", "Blocked fork bomb pattern.")
+
+    highest_ask = None
+
+    for sub in extract_command_substitutions(cleaned):
+        sub_res = check_shell_command(sub, eff_cwd, depth=depth + 1)
+        if sub_res[0] == "deny":
+            return sub_res
+        if sub_res[0] == "force_ask" and highest_ask is None:
+            highest_ask = sub_res
+
+    for pipe_segs in split_pipelines(cleaned):
+        res, eff_cwd = check_pipeline(pipe_segs, eff_cwd, depth=depth)
+        if res[0] == "deny":
+            return res
+        if res[0] == "force_ask" and highest_ask is None:
+            highest_ask = res
+
+    if highest_ask is not None:
+        return highest_ask
+    return ("allow", "OK", "")
+
+
+def check_file_mutation(path_str, cwd):
+    try:
+        resolved = normalize_path(path_str, cwd)
+    except ValueError as exc:
+        return ("force_ask", "INVALID_PATH", f"Invalid file path ({exc}); confirm manually.")
+    prot = classify_protected_file(resolved)
+    if prot == "deny":
+        return ("deny", "GUARDRAIL_SELF_PROTECT", f"Blocked modification of guardrail/hook file: {resolved}")
+    if prot == "force_ask":
+        return ("force_ask", "PROTECTED_FILE_EDIT", f"Modifying protected config/credential file requires confirmation: {resolved}")
+    return ("allow", "OK", "")
+
+
+def emit_antigravity(decision, reason):
+    out = {"decision": decision}
+    if reason and decision != "allow":
+        out["reason"] = reason
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def emit_claude(decision, reason):
+    if decision == "allow":
+        sys.stdout.write("{}\n")
+    else:
+        mapped = "deny" if decision == "deny" else "ask"
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": mapped,
+                "permissionDecisionReason": reason or "Blocked by agent-guardrail.",
+            }
+        }
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def emit_fail_closed(protocol, reason):
+    if protocol == "antigravity":
+        emit_antigravity("force_ask", reason)
+        return 0
+    if protocol == "claude":
+        emit_claude("ask", reason)
+        return 0
+    sys.stderr.write(reason + "\n")
+    sys.stderr.flush()
+    return 2
+
+
+def guess_protocol_from_env_or_raw(raw):
+    if '"toolCall"' in raw or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "antigravity"
+    if '"tool_name"' in raw or '"tool_input"' in raw or any(k.startswith("CLAUDE") for k in os.environ):
+        return "claude"
+    return "unknown"
+
+
+def main():
+    global DETECTED_PROTOCOL
+    raw = sys.stdin.read(MAX_STDIN_BYTES)
+    DETECTED_PROTOCOL = guess_protocol_from_env_or_raw(raw)
+
+    if not raw.strip():
+        return emit_fail_closed(DETECTED_PROTOCOL, "Guardrail received empty hook payload; confirm manually.")
+
+    try:
+        payload = json.loads(raw)
+    except Exception as exc:
+        append_audit(DETECTED_PROTOCOL, "unknown", "force_ask", "PARSE_ERROR", str(exc))
+        return emit_fail_closed(DETECTED_PROTOCOL, f"Guardrail could not parse hook payload ({exc}); confirm manually.")
+
+    if not isinstance(payload, dict):
+        append_audit(DETECTED_PROTOCOL, "unknown", "force_ask", "INVALID_PAYLOAD", type(payload).__name__)
+        return emit_fail_closed(DETECTED_PROTOCOL, "Guardrail received non-object payload; confirm manually.")
+
+    if "toolCall" in payload:
+        DETECTED_PROTOCOL = "antigravity"
+        tc = payload.get("toolCall")
+        if not isinstance(tc, dict):
+            return emit_fail_closed("antigravity", "Malformed toolCall payload; confirm manually.")
+        tool_name = str(tc.get("name", ""))
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else HOME
+
+        if tool_name == "run_command":
+            cmd = str(args.get("CommandLine") or args.get("command") or "")
+            decision, rule_id, reason = check_shell_command(cmd, cwd)
+            detail = cmd
+        elif tool_name == "manage_task" and str(args.get("Action", "")) == "send_input":
+            inp = str(args.get("Input") or "")
+            decision, rule_id, reason = check_shell_command(inp, cwd)
+            detail = inp
+        elif tool_name in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
+            fpath = str(args.get("Path") or args.get("TargetFile") or args.get("AbsolutePath") or args.get("path") or "")
+            decision, rule_id, reason = check_file_mutation(fpath, cwd)
+            detail = fpath
+        else:
+            decision, rule_id, reason, detail = "allow", "OK", "", ""
+
+        if decision != "allow":
+            append_audit("antigravity", tool_name, decision, rule_id, detail)
+        emit_antigravity(decision, reason)
+        return 0
+
+    if "tool_name" in payload or "tool_input" in payload:
+        DETECTED_PROTOCOL = "claude"
+        tool_name = str(payload.get("tool_name", ""))
+        t_in = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else HOME
+
+        if tool_name == "Bash" or ("command" in t_in and not tool_name):
+            cmd = str(t_in.get("command") or "")
+            decision, rule_id, reason = check_shell_command(cmd, cwd)
+            detail = cmd
+        elif tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            fpath = str(t_in.get("file_path") or t_in.get("notebook_path") or t_in.get("path") or "")
+            decision, rule_id, reason = check_file_mutation(fpath, cwd)
+            detail = fpath
+        else:
+            decision, rule_id, reason, detail = "allow", "OK", "", ""
+
+        if decision != "allow":
+            append_audit("claude", tool_name, decision, rule_id, detail)
+        emit_claude(decision, reason)
+        return 0
+
+    return emit_fail_closed(DETECTED_PROTOCOL, "Guardrail received unrecognized hook payload schema; confirm manually.")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        append_audit(DETECTED_PROTOCOL, "internal", "force_ask", "INTERNAL_ERROR", str(exc))
+        sys.exit(emit_fail_closed(DETECTED_PROTOCOL, f"Guardrail internal error ({exc}); please confirm."))
