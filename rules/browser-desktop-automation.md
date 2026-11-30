@@ -1,0 +1,9 @@
+<!-- browser-desktop-automation -->
+## Browser & Desktop Automation Priority
+Default to the Vercel Labs CLIs over all other browser or desktop GUI tools (built-in browser subagent, Playwright MCP, Chrome DevTools MCP, Orca embedded browser, and `orca computer`):
+
+- **Web pages, web apps, & Electron desktop apps (VS Code, Slack, Figma, Notion, Discord, Spotify):** Use `agent-browser` CLI first. Before first use in a session, run `agent-browser skills get core` (plus `agent-browser skills get electron`, `slack`, or `dogfood` when relevant).
+- **Main logged-in Google Chrome ("Chrome chính"):** Use `agent-chrome` (wraps `agent-browser --config ~/.agent-browser/main-chrome.json --session main-chrome` with `--auto-connect`, `--pin-tab`, content boundaries, and confirmation gates on `upload`, `state_save`/`state_load`, `cookies_*`, `storage_*`, `evaluate`, and `download`). Run `agent-chrome status` first; if remote debugging is off, ask the user to run `agent-chrome setup` (exposes all open Chrome profiles). Run `agent-chrome close` when done.
+- **Native macOS desktop apps (Finder, System Settings, native UI, windows, menus, notifications, clipboard):** Use `agent-desktop` CLI first (strictly headless by default; pass `--headed` only when the user explicitly requests visible/foreground control). Before first use in a session, run `agent-desktop skills get desktop` and `agent-desktop skills get platform` (or search `agent-desktop` via `mcproute`).
+- **Fallback:** Use Playwright MCP, Chrome DevTools MCP, the built-in browser subagent, or `orca computer` only when the user explicitly names them, when an Orca-managed worktree/browser is specifically targeted, or when `agent-browser` / `agent-desktop` cannot complete the step (e.g., missing macOS Accessibility grant).
+<!-- browser-desktop-automation -->
