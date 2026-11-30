@@ -1,0 +1,1854 @@
+#!/bin/zsh
+set -uo pipefail
+umask 077
+
+export HOME="${HOME:-$(eval echo ~"$(id -un)")}"
+export LANG="en_US.UTF-8"
+export LC_ALL="en_US.UTF-8"
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15"
+export CI=1
+export HOMEBREW_NO_ENV_HINTS=1
+
+DRY_RUN=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run|-n) DRY_RUN=1 ;;
+  esac
+done
+
+# Safely source nvm without set -u / pipefail breaking nvm.sh
+export NVM_DIR="$HOME/.nvm"
+NVM_WARN=""
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+  set +u
+  set +o pipefail
+  . "$NVM_DIR/nvm.sh" --no-use
+  if ! nvm use default >/dev/null 2>&1; then
+    NVM_WARN="[warn] nvm use default failed; falling back to system/Homebrew node"
+  fi
+  set -u
+  set -o pipefail
+fi
+
+# Build clean deduplicated PATH preserving nvm > ~/.local/bin > bun > Homebrew > /usr/local/bin > system
+RAW_PATH="${NVM_BIN:+$NVM_BIN:}$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/go/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+typeset -U path_arr
+path_arr=(${(s/:/)RAW_PATH})
+export PATH="${(j/:/)path_arr}"
+
+# Prefer Homebrew Python 3.11+ (has stdlib tomllib), fallback to Apple Python 3
+PYTHON_BIN="/usr/bin/python3"
+if [ -x "/opt/homebrew/bin/python3" ]; then
+  PYTHON_BIN="/opt/homebrew/bin/python3"
+fi
+
+# Prevent idle sleep mid-upgrade on unattended 11am runs (especially with sleep=1 / Power Nap)
+CAFFEINATE_PREFIX=()
+if [ "$DRY_RUN" -eq 0 ] && [ -x "/usr/bin/caffeinate" ]; then
+  CAFFEINATE_PREFIX=(/usr/bin/caffeinate -i)
+fi
+
+"${CAFFEINATE_PREFIX[@]}" "$PYTHON_BIN" -u - "$DRY_RUN" "$NVM_WARN" <<'PY'
+import datetime
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:
+    tomllib = None
+
+HOME = os.path.expanduser("~")
+DRY_RUN = len(sys.argv) > 1 and sys.argv[1] == "1"
+NVM_WARN = sys.argv[2] if len(sys.argv) > 2 else ""
+LOG_FILE = os.path.join(HOME, "Library", "Logs", "mcp-autoupdate.log")
+LOCK_FILE = os.path.join(HOME, "Library", "Caches", "mcp-autoupdate.lock")
+MAX_LOG_ROTATIONS = 7
+try:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+except Exception:
+    pass
+
+
+def _parse_cooldown_days():
+    raw = os.environ.get("AUTOUPDATE_COOLDOWN_DAYS", "2").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 2
+
+
+COOLDOWN_DAYS = _parse_cooldown_days()
+ALLOW_MAJOR = os.environ.get("AUTOUPDATE_ALLOW_MAJOR", "0").strip().lower() in ("1", "true", "yes")
+COOLDOWN_CUTOFF_DT = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=COOLDOWN_DAYS)
+COOLDOWN_CUTOFF_ISO = COOLDOWN_CUTOFF_DT.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+# Base system runtimes excluded from implicit skill-reference Homebrew discovery
+BREW_BASE_RUNTIMES = {
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "python", "python3", "ruby",
+    "perl", "go", "rust", "cargo", "git", "bash", "zsh", "sh", "curl", "wget",
+    "jq", "uv", "pipx", "ffmpeg", "openssl", "sqlite", "sqlite3", "make", "cmake",
+}
+
+NPX_VALUE_FLAGS = {
+    "--registry", "--cache", "--userconfig", "--prefix", "--workspace", "-w",
+    "--call", "-c", "--shell", "--loglevel", "--npm-path",
+}
+UVX_VALUE_FLAGS = {
+    "--python", "-p", "--with", "-w", "--with-editable", "--with-requirements",
+    "--index", "--index-url", "-i", "--default-index", "--extra-index-url",
+    "--directory", "--project", "--cache-dir", "--config-file", "--find-links",
+    "-f", "--exclude-newer", "--resolution", "--prerelease", "--link-mode",
+    "--python-preference", "--python-fetch", "--env-file",
+}
+
+STATS = {"updated": 0, "up_to_date": 0, "skipped": 0, "failed": 0}
+LOG_FH = None
+IS_TTY = sys.stdout.isatty()
+
+
+def log(msg=""):
+    text = str(msg)
+    if LOG_FH is not None:
+        LOG_FH.write(text + "\n")
+        LOG_FH.flush()
+    if DRY_RUN or IS_TTY or LOG_FH is None:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
+
+def strip_ansi(text):
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text or "")
+
+
+def rel_home(path):
+    if path == HOME:
+        return "~"
+    if path.startswith(HOME + "/"):
+        return "~/" + path[len(HOME) + 1:]
+    return path
+
+
+def run_cmd(cmd, *, env=None, timeout=180, cwd=None):
+    """Run command non-interactively in its own session; kill entire process group on timeout."""
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        )
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+        return subprocess.CompletedProcess(cmd, 124, "", f"timeout after {timeout}s")
+    except Exception as exc:
+        return subprocess.CompletedProcess(cmd, 1, "", str(exc))
+
+
+def acquire_lock():
+    """Acquire exclusive non-blocking flock WITHOUT truncating the file first."""
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    fh = os.fdopen(fd, "r+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+def open_rotated_log():
+    """Rotate up to MAX_LOG_ROTATIONS previous logs and open fresh 0600 log AFTER lock is held."""
+    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+    if os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 0:
+        for i in range(MAX_LOG_ROTATIONS - 1, 0, -1):
+            src = f"{LOG_FILE}.{i}"
+            dst = f"{LOG_FILE}.{i + 1}"
+            if os.path.exists(src):
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        try:
+            os.replace(LOG_FILE, f"{LOG_FILE}.1")
+        except OSError:
+            pass
+    fd = os.open(LOG_FILE, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def wait_for_network(max_wait_sec=90):
+    """Real HTTPS HEAD probe against npm & GitHub (defeats stale DNS cache & captive portals)."""
+    endpoints = [
+        "https://registry.npmjs.org/-/ping",
+        "https://api.github.com/zen",
+    ]
+    deadline = time.monotonic() + max_wait_sec
+    delay = 2.0
+    attempt = 0
+    while True:
+        attempt += 1
+        ok_count = 0
+        for url in endpoints:
+            req = urllib.request.Request(
+                url,
+                method="HEAD",
+                headers={"User-Agent": "mcp-autoupdate/2.0"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    if 200 <= resp.status < 400:
+                        ok_count += 1
+            except urllib.error.HTTPError as he:
+                # 403/429 still proves real TLS handshake + routable endpoint (not captive portal)
+                if he.code in (403, 405, 429):
+                    ok_count += 1
+            except Exception:
+                pass
+        if ok_count == len(endpoints):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 1.5, 10.0)
+
+
+def notify_failure(summary_text):
+    osa = shutil.which("osascript")
+    if not osa or DRY_RUN:
+        return
+    safe = summary_text.replace("\\", "\\\\").replace('"', '\\"')
+    run_cmd(
+        [
+            osa, "-e",
+            f'display notification "{safe}" with title "11am Agent Auto-Update" subtitle "Check ~/Library/Logs/mcp-autoupdate.log"',
+        ],
+        timeout=10,
+    )
+
+
+def parse_codex_toml_servers(toml_path):
+    servers = {}
+    if not os.path.isfile(toml_path):
+        return servers
+    if tomllib is not None:
+        try:
+            with open(toml_path, "rb") as f:
+                data = tomllib.load(f)
+            raw = data.get("mcp_servers", {})
+            if isinstance(raw, dict):
+                for name, cfg in raw.items():
+                    if isinstance(cfg, dict):
+                        servers[name] = cfg
+            return servers
+        except Exception:
+            # Codex sometimes writes TOML 1.1 multiline inline tables in unrelated sections;
+            # extract only [mcp_servers...] blocks and parse them with stdlib tomllib.
+            try:
+                with open(toml_path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
+                mcp_blocks = []
+                in_mcp = False
+                for ln in lines:
+                    s = ln.strip()
+                    if s.startswith("[") and not s.startswith("[["):
+                        in_mcp = s.startswith("[mcp_servers.") or s == "[mcp_servers]"
+                    if in_mcp:
+                        mcp_blocks.append(ln)
+                if mcp_blocks:
+                    data = tomllib.loads("".join(mcp_blocks))
+                    raw = data.get("mcp_servers", {})
+                    if isinstance(raw, dict):
+                        for name, cfg in raw.items():
+                            if isinstance(cfg, dict):
+                                servers[name] = cfg
+                    return servers
+            except Exception as exc:
+                log(f"[warn] tomllib failed on {rel_home(toml_path)} [mcp_servers]: {exc}")
+    # Fallback minimal parser if stdlib tomllib is unavailable
+    try:
+        with open(toml_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return servers
+    current = None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m_sec = re.match(r'^\[mcp_servers\.([^\]]+)\]\s*$', line)
+        if m_sec:
+            key = m_sec.group(1).strip('"\'')
+            if "." not in key:
+                current = key
+                servers.setdefault(current, {})
+            else:
+                current = None
+            continue
+        if line.startswith("["):
+            current = None
+            continue
+        if current is None:
+            continue
+        m_cmd = re.match(r'^command\s*=\s*["\']([^"\']+)["\']', line)
+        if m_cmd:
+            servers[current]["command"] = m_cmd.group(1)
+    return servers
+
+
+def resolve_source_ref(sref):
+    """Resolve mcproute zero-secret sourceRef back to its target MCP entry."""
+    if not isinstance(sref, dict):
+        return None, None
+    ref_path = sref.get("path")
+    ref_key = sref.get("key")
+    if not ref_path or not ref_key or not os.path.isfile(ref_path):
+        return None, None
+    try:
+        with open(ref_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        srv = data.get("mcpServers", {}).get(ref_key)
+        if isinstance(srv, dict):
+            return ref_path, srv
+    except Exception:
+        pass
+    return None, None
+
+
+def load_all_mcp_servers():
+    """Load MCP entries across ALL known clients + plugin configs + mcproute registry."""
+    entries = []
+
+    def ingest_json_mcp_file(path):
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            log(f"[warn] Could not parse {rel_home(path)}: {exc}")
+            return
+        # Standard mcpServers dict
+        servers = data.get("mcpServers", {})
+        if isinstance(servers, dict):
+            for name, cfg in servers.items():
+                if isinstance(cfg, dict):
+                    entries.append((path, name, cfg))
+        # Claude Code project-scoped MCPs (~/.claude.json -> projects.<path>.mcpServers)
+        projects = data.get("projects", {})
+        if isinstance(projects, dict):
+            for proj_path, pcfg in projects.items():
+                if isinstance(pcfg, dict):
+                    pmcp = pcfg.get("mcpServers", {})
+                    if isinstance(pmcp, dict):
+                        for name, cfg in pmcp.items():
+                            if isinstance(cfg, dict):
+                                entries.append((path, f"{os.path.basename(proj_path)}:{name}", cfg))
+        # OpenCode schema (~/.config/opencode/opencode.json -> mcp.<name>.command = [cmd, ...args])
+        opencode_mcp = data.get("mcp", {})
+        if isinstance(opencode_mcp, dict):
+            for name, cfg in opencode_mcp.items():
+                if isinstance(cfg, dict):
+                    cmd_val = cfg.get("command")
+                    if isinstance(cmd_val, list) and cmd_val:
+                        entries.append((path, name, {"command": cmd_val[0], "args": cmd_val[1:]}))
+                    elif isinstance(cmd_val, str):
+                        entries.append((path, name, cfg))
+
+    json_paths = (
+        [
+            os.path.join(HOME, ".gemini", "config", "mcp_config.json"),
+            os.path.join(HOME, ".gemini", "settings.json"),
+            os.path.join(HOME, ".claude.json"),
+            os.path.join(HOME, ".cursor", "mcp.json"),
+            os.path.join(HOME, ".config", "devin", "mcp_config.json"),
+            os.path.join(HOME, ".config", "opencode", "opencode.json"),
+            os.path.join(HOME, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
+        ]
+        + sorted(glob.glob(os.path.join(HOME, ".gemini", "config", "plugins", "*", "mcp_config.json")))
+        + sorted(glob.glob(os.path.join(HOME, ".gemini", "config", "plugins", "*", "mcp.json")))
+        + sorted(glob.glob(os.path.join(HOME, ".claude", "plugins", "cache", "*", "*", "*", ".mcp.json")))
+    )
+    for path in json_paths:
+        ingest_json_mcp_file(path)
+
+    # Scan mcproute v2 registry (including direct commands AND sourceRef targets)
+    mcproute_registry = os.path.join(
+        HOME, ".gemini", "config", "plugins", "mcp-router", "server", "registry.json"
+    )
+    if os.path.isfile(mcproute_registry):
+        try:
+            with open(mcproute_registry, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            servers = data.get("servers", {})
+            if isinstance(servers, dict):
+                for name, cfg in servers.items():
+                    if not isinstance(cfg, dict):
+                        continue
+                    if cfg.get("command"):
+                        entries.append((mcproute_registry, name, cfg))
+                    elif cfg.get("sourceRef"):
+                        rpath, rcfg = resolve_source_ref(cfg.get("sourceRef"))
+                        if rcfg:
+                            entries.append((rpath, name, rcfg))
+        except Exception as exc:
+            log(f"[warn] Could not parse {rel_home(mcproute_registry)}: {exc}")
+
+    codex_path = os.path.join(HOME, ".codex", "config.toml")
+    for name, cfg in parse_codex_toml_servers(codex_path).items():
+        entries.append((codex_path, name, cfg))
+
+    return entries
+
+
+def extract_npx_package_group(args):
+    """Extract sorted tuple of npm packages for one npx invocation (matches libnpmexec cache hash)."""
+    pkgs = []
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok in ("-p", "--package") and i + 1 < len(args):
+            pkgs.append(str(args[i + 1]))
+            i += 2
+            continue
+        if tok.startswith("--package=") or tok.startswith("-p="):
+            pkgs.append(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok in NPX_VALUE_FLAGS and i + 1 < len(args):
+            i += 2
+            continue
+        if tok == "--":
+            if i + 1 < len(args) and not pkgs:
+                pkgs.append(str(args[i + 1]))
+            break
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if not pkgs:
+            pkgs.append(tok)
+        break
+    return tuple(sorted(set(pkgs))) if pkgs else None
+
+
+def extract_uvx_pkg(args):
+    """Extract target package spec for uvx / `uv tool run`, skipping value-taking flags."""
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok == "--from" and i + 1 < len(args):
+            return str(args[i + 1])
+        if tok.startswith("--from="):
+            return tok.split("=", 1)[1]
+        if tok in UVX_VALUE_FLAGS and i + 1 < len(args):
+            i += 2
+            continue
+        if tok == "--":
+            return str(args[i + 1]) if i + 1 < len(args) else None
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def extract_docker_image(args):
+    """Extract container image from `docker run ... <image>`."""
+    if not args or str(args[0]) != "run":
+        return None
+    docker_value_flags = {
+        "-e", "--env", "--env-file", "-v", "--volume", "--mount", "-p", "--publish",
+        "--name", "--network", "--net", "-u", "--user", "-w", "--workdir",
+        "--entrypoint", "--platform", "--pull", "--label", "-l", "--add-host",
+        "--dns", "--hostname", "-h", "--memory", "-m", "--cpus", "--log-driver",
+    }
+    i = 1
+    while i < len(args):
+        tok = str(args[i])
+        if tok in docker_value_flags and i + 1 < len(args):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def pkg_name_from_spec(spec):
+    if spec.startswith("@"):
+        idx = spec.find("@", 1)
+        return spec if idx == -1 else spec[:idx]
+    idx = spec.find("@")
+    return spec if idx == -1 else spec[:idx]
+
+
+def resolve_brew_from_path(target):
+    if not target:
+        return None, None
+    m = re.match(r"^/(?:opt/homebrew|usr/local)/Cellar/([^/]+)/", target)
+    if m:
+        return "formula", m.group(1)
+    m = re.match(r"^/(?:opt/homebrew|usr/local)/Caskroom/([^/]+)/", target)
+    if m:
+        return "cask", m.group(1)
+    return None, None
+
+
+def resolve_brew_from_binary(candidate):
+    if not candidate:
+        return None, None
+    expanded = os.path.expanduser(str(candidate))
+    target = None
+    if "/" in expanded and os.path.exists(expanded):
+        target = os.path.realpath(expanded)
+    elif "/" not in expanded:
+        w = shutil.which(expanded)
+        if w:
+            target = os.path.realpath(w)
+    return resolve_brew_from_path(target)
+
+
+def inspect_binary_target(candidate, global_npm_pkgs, brew_formulae, brew_casks, base_dir=None):
+    if not candidate:
+        return
+    expanded = os.path.expanduser(str(candidate))
+    resolved_cmd = None
+    if "/" in expanded:
+        cand_path = expanded if os.path.isabs(expanded) else (
+            os.path.join(base_dir, expanded) if base_dir else expanded
+        )
+        if os.path.exists(cand_path):
+            resolved_cmd = os.path.realpath(cand_path)
+    elif expanded not in BREW_BASE_RUNTIMES:
+        which_path = shutil.which(expanded)
+        if which_path:
+            resolved_cmd = os.path.realpath(which_path)
+
+    if not resolved_cmd:
+        return
+
+    m_npm = re.match(r"^(.+)/lib/node_modules/((?:@[^/]+/)?[^/]+)/", resolved_cmd)
+    if m_npm:
+        prefix, pkg = m_npm.group(1), m_npm.group(2)
+        if pkg not in ("npm", "corepack"):
+            global_npm_pkgs[(prefix, pkg)] = True
+
+    kind, name = resolve_brew_from_path(resolved_cmd)
+    if kind == "formula" and name not in BREW_BASE_RUNTIMES and not name.startswith("python@"):
+        brew_formulae.add(name)
+    elif kind == "cask" and name not in BREW_BASE_RUNTIMES:
+        brew_casks.add(name)
+
+
+def discover_skill_referenced_binaries():
+    """Scan installed SKILL.md frontmatter (full file, symlink-safe) for required/allowed CLI binaries."""
+    bins = set()
+    skill_roots = [
+        os.path.join(HOME, ".agents", "skills"),
+        os.path.join(HOME, "agent-library", "skills"),
+        os.path.join(HOME, ".gemini", "config", "skills"),
+        os.path.join(HOME, ".gemini", "config", "plugins"),
+        os.path.join(HOME, ".claude", "skills"),
+        os.path.join(HOME, ".codex", "skills"),
+    ]
+    seen_files = set()
+    for root in skill_roots:
+        if not os.path.isdir(root):
+            continue
+        seen_dirs = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            try:
+                st = os.stat(dirpath)
+                key = (st.st_dev, st.st_ino)
+            except OSError:
+                dirnames[:] = []
+                continue
+            if key in seen_dirs:
+                dirnames[:] = []
+                continue
+            seen_dirs.add(key)
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in (".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build")
+            ]
+            if "SKILL.md" not in filenames:
+                continue
+            full = os.path.realpath(os.path.join(dirpath, "SKILL.md"))
+            if full in seen_files:
+                continue
+            seen_files.add(full)
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read(16384)
+            except OSError:
+                continue
+            m_fm = re.match(r"^---\s*\n(.*?)\n---", text, re.DOTALL)
+            if not m_fm:
+                continue
+            fm = m_fm.group(1)
+            in_req = False
+            for line in fm.splitlines():
+                if re.match(r"^requirements\s*:", line):
+                    in_req = True
+                    continue
+                if in_req:
+                    m_item = re.match(r"^\s*-\s*([A-Za-z0-9._-]+)\s*$", line)
+                    if m_item:
+                        bins.add(m_item.group(1))
+                    elif line.strip() and not line.startswith(" "):
+                        in_req = False
+            for m_bash in re.finditer(r"Bash\(([A-Za-z0-9._-]+)(?:[:\s)])", fm):
+                bins.add(m_bash.group(1))
+    return bins - BREW_BASE_RUNTIMES
+
+
+def parse_uv_tools():
+    uv_bin = shutil.which("uv")
+    tools = {}
+    if not uv_bin:
+        return tools
+    res = run_cmd([uv_bin, "tool", "list", "--no-config"], timeout=30, cwd=HOME)
+    if res.returncode != 0:
+        return tools
+    for ln in res.stdout.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("-"):
+            continue
+        parts = s.split()
+        if len(parts) >= 2:
+            tools[parts[0]] = parts[1]
+    return tools
+
+
+def get_npx_cache_dir(npm_bin):
+    if npm_bin:
+        r = run_cmd([npm_bin, "config", "get", "cache"], timeout=20, cwd=tempfile.gettempdir())
+        if r.returncode == 0 and r.stdout.strip():
+            return os.path.join(r.stdout.strip(), "_npx")
+    return os.path.join(HOME, ".npm", "_npx")
+
+
+def read_npx_group_versions(npx_cache_root, pkg_group):
+    cache_hash = hashlib.sha512("\n".join(pkg_group).encode("utf-8")).hexdigest()[:16]
+    vers = {}
+    for spec in pkg_group:
+        pkg_name = pkg_name_from_spec(spec)
+        pjson = os.path.join(npx_cache_root, cache_hash, "node_modules", pkg_name, "package.json")
+        if os.path.isfile(pjson):
+            try:
+                with open(pjson, "r", encoding="utf-8") as f:
+                    vers[pkg_name] = json.load(f).get("version", "unknown")
+            except Exception:
+                vers[pkg_name] = "unknown"
+    return cache_hash, vers
+
+
+def phase_1_mcp_and_toolchains(entries):
+    log("\n--- [Phase 1] MCP Servers & Global Toolchains (npm / pnpm / bun / uv / pipx / npx / uvx / docker) ---")
+    npx_groups = set()
+    uvx_pkgs = set()
+    docker_images = set()
+    global_npm_pkgs = {}
+    brew_formulae = set()
+    brew_casks = set()
+
+    for src_path, _name, cfg in entries:
+        cmd = str(cfg.get("command", "")).strip()
+        args = cfg.get("args") or []
+        if not cmd:
+            continue
+        base_dir = cfg.get("cwd") or os.path.dirname(src_path)
+        base = os.path.basename(cmd)
+        if base in ("npx", "pnpx", "bunx"):
+            grp = extract_npx_package_group(args)
+            if grp:
+                npx_groups.add(grp)
+        elif base == "pnpm" and len(args) >= 2 and str(args[0]) == "dlx":
+            grp = extract_npx_package_group(args[1:])
+            if grp:
+                npx_groups.add(grp)
+        elif base == "uvx":
+            pkg = extract_uvx_pkg(args)
+            if pkg:
+                uvx_pkgs.add(pkg)
+        elif base == "uv" and len(args) >= 3 and str(args[0]) == "tool" and str(args[1]) == "run":
+            pkg = extract_uvx_pkg(args[2:])
+            if pkg:
+                uvx_pkgs.add(pkg)
+        elif base == "docker":
+            img = extract_docker_image(args)
+            if img:
+                docker_images.add(img)
+        else:
+            inspect_binary_target(cmd, global_npm_pkgs, brew_formulae, brew_casks, base_dir=base_dir)
+            for arg in args:
+                if isinstance(arg, str) and ("/" in arg or arg.endswith(".js") or arg.endswith(".mjs")):
+                    inspect_binary_target(arg, global_npm_pkgs, brew_formulae, brew_casks, base_dir=base_dir)
+
+    # Also inspect ~/.local/bin executables
+    for bin_candidate in sorted(glob.glob(os.path.join(HOME, ".local", "bin", "*"))):
+        inspect_binary_target(bin_candidate, global_npm_pkgs, brew_formulae, brew_casks)
+
+    # Dynamically discover ALL user-installed global npm packages across ALL nvm versions + Homebrew/system
+    npm_candidates = []
+    raw_npms = (
+        [shutil.which("npm")]
+        + sorted(glob.glob(os.path.join(HOME, ".nvm", "versions", "node", "*", "bin", "npm")))
+        + ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"]
+    )
+    seen_real_npms = set()
+    for cand in raw_npms:
+        if cand and os.path.isfile(cand):
+            rc = os.path.realpath(cand)
+            if rc not in seen_real_npms:
+                seen_real_npms.add(rc)
+                npm_candidates.append(cand)
+
+    primary_npm = npm_candidates[0] if npm_candidates else None
+    for cand_npm in npm_candidates:
+        cand_env = os.environ.copy()
+        cand_env["PATH"] = f"{os.path.dirname(cand_npm)}:{cand_env.get('PATH', '')}"
+        prefix_res = run_cmd([cand_npm, "prefix", "-g"], env=cand_env, timeout=30, cwd=HOME)
+        ls_res = run_cmd([cand_npm, "ls", "-g", "--depth=0", "--json"], env=cand_env, timeout=30, cwd=HOME)
+        if prefix_res.returncode == 0 and ls_res.stdout.strip():
+            active_prefix = prefix_res.stdout.strip()
+            try:
+                # Parse JSON even when npm ls exits 1 due to peer-dep warnings
+                deps = json.loads(ls_res.stdout).get("dependencies", {})
+                for pkg in deps:
+                    if pkg not in ("npm", "corepack"):
+                        global_npm_pkgs[(active_prefix, pkg)] = True
+            except Exception as exc:
+                log(f"[warn] Could not parse `npm ls -g` for {cand_npm}: {exc}")
+
+    log(
+        f"Discovered: {len(global_npm_pkgs)} global npm pkg(s), "
+        f"{len(npx_groups)} npx MCP group(s), {len(uvx_pkgs)} uvx MCP(s), {len(docker_images)} docker MCP(s)."
+    )
+
+    # 1a. Global npm packages (with supply-chain cooldown & major/0.x-minor guard)
+    def parse_semver_tuple(v):
+        m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", (v or "").strip())
+        return tuple(int(x) for x in m.groups()) if m else None
+
+    def parse_iso_utc(ts):
+        if not ts or not isinstance(ts, str):
+            return None
+        try:
+            dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            return None
+
+    def is_compatible_semver(cur_tup, cand_tup):
+        if ALLOW_MAJOR:
+            return True
+        if cur_tup[0] == 0:
+            return cand_tup[0] == 0 and cand_tup[1] == cur_tup[1]
+        return cand_tup[0] == cur_tup[0]
+
+    def select_safe_version(current_ver, latest_ver, version_times):
+        """Return (target_ver, held_reason) obeying COOLDOWN_DAYS, ALLOW_MAJOR, 0.x minor guard & no-downgrade."""
+        cur_tup = parse_semver_tuple(current_ver)
+        latest_tup = parse_semver_tuple(latest_ver)
+        if not cur_tup or not latest_tup:
+            if current_ver == latest_ver:
+                return current_ver, None
+            return current_ver, f"unparseable-semver (current={current_ver}, latest={latest_ver}); skipped safely"
+        if latest_tup <= cur_tup:
+            return current_ver, None
+
+        mature_compat = []
+        mature_breaking = []
+        for v_str, pub_dt in version_times.items():
+            vt = parse_semver_tuple(v_str)
+            if not vt or vt <= cur_tup or vt > latest_tup:
+                continue
+            if COOLDOWN_DAYS > 0 and (pub_dt is None or pub_dt > COOLDOWN_CUTOFF_DT):
+                continue
+            if is_compatible_semver(cur_tup, vt):
+                mature_compat.append((vt, v_str))
+            else:
+                mature_breaking.append((vt, v_str))
+
+        if mature_compat:
+            return max(mature_compat)[1], None
+        if mature_breaking and not ALLOW_MAJOR:
+            best_brk = max(mature_breaking)[1]
+            return current_ver, f"major-held ({current_ver} -> {best_brk}; set AUTOUPDATE_ALLOW_MAJOR=1 to upgrade)"
+        if not ALLOW_MAJOR and not is_compatible_semver(cur_tup, latest_tup):
+            return current_ver, f"major-held ({current_ver} -> {latest_ver}; set AUTOUPDATE_ALLOW_MAJOR=1 to upgrade)"
+        if COOLDOWN_DAYS > 0:
+            return current_ver, f"cooldown<{COOLDOWN_DAYS}d (latest={latest_ver})"
+        return latest_ver, None
+
+    def query_pypi_release_times(pkg_name):
+        url = f"https://pypi.org/pypi/{pkg_name}/json"
+        req = urllib.request.Request(url, headers={"User-Agent": "mcp-autoupdate/2.2"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            return None, None, str(exc)
+        latest_ver = str((data.get("info") or {}).get("version") or "").strip()
+        vtimes = {}
+        for v_str, files in (data.get("releases") or {}).items():
+            if not isinstance(files, list) or not files:
+                continue
+            dts = []
+            for fobj in files:
+                if not isinstance(fobj, dict) or fobj.get("yanked"):
+                    continue
+                dt = parse_iso_utc(fobj.get("upload_time_iso_8601") or fobj.get("upload_time"))
+                if dt is not None:
+                    dts.append(dt)
+            if dts:
+                vtimes[v_str] = min(dts)
+        return latest_ver, vtimes, None
+
+    upgraded_npm_pkgs = set()
+    for prefix, pkg in sorted(global_npm_pkgs.keys()):
+        pkg_json_path = os.path.join(prefix, "lib", "node_modules", pkg, "package.json")
+        current_ver = "unknown"
+        if os.path.isfile(pkg_json_path):
+            try:
+                with open(pkg_json_path, "r", encoding="utf-8") as f:
+                    current_ver = json.load(f).get("version", "unknown")
+            except Exception:
+                pass
+
+        own_npm = os.path.join(prefix, "bin", "npm")
+        using_own_npm = os.path.isfile(own_npm)
+        prefix_npm = own_npm if using_own_npm else (primary_npm or "npm")
+
+        env = os.environ.copy()
+        prefix_bin = os.path.join(prefix, "bin")
+        if os.path.isdir(prefix_bin):
+            env["PATH"] = f"{prefix_bin}:{env.get('PATH', '')}"
+
+        res = run_cmd([prefix_npm, "view", pkg, "time", "dist-tags", "--json"], env=env, timeout=60, cwd=HOME)
+        if res.returncode != 0 or not res.stdout.strip():
+            log(f"[Global npm] {pkg}: failed to query registry ({res.stderr.strip()[:160]})")
+            STATS["failed"] += 1
+            continue
+        try:
+            meta = json.loads(res.stdout)
+        except Exception as exc:
+            log(f"[Global npm] {pkg}: invalid registry JSON ({exc})")
+            STATS["failed"] += 1
+            continue
+
+        dist_tags = meta.get("dist-tags") or {}
+        raw_times = meta.get("time") or {}
+        vtimes = {k: parse_iso_utc(v) for k, v in raw_times.items()}
+        latest_ver = str(dist_tags.get("latest", "")).strip()
+        if not latest_ver:
+            log(f"[Global npm] {pkg}: missing latest dist-tag")
+            STATS["failed"] += 1
+            continue
+
+        target_ver, held_reason = select_safe_version(current_ver, latest_ver, vtimes)
+
+        log(f"[Global npm] {pkg} ({rel_home(prefix)}): current={current_ver}, latest={latest_ver}")
+        if held_reason:
+            log(f"  -> [shield] {held_reason}")
+            STATS["skipped"] += 1
+            continue
+        if target_ver != current_ver:
+            if DRY_RUN:
+                log(f"  -> [dry-run] would update {pkg} -> {target_ver} (min-release-age={COOLDOWN_DAYS}d)")
+                continue
+            install_cmd = [prefix_npm, "install", "-g", f"{pkg}@{target_ver}", "--no-fund", "--no-audit"]
+            if COOLDOWN_DAYS > 0:
+                install_cmd.append(f"--min-release-age={COOLDOWN_DAYS}")
+            if not using_own_npm:
+                install_cmd.extend(["--prefix", prefix])
+            up = run_cmd(install_cmd, env=env, timeout=300, cwd=HOME)
+            if up.returncode == 0:
+                log(f"  -> Updated {pkg} -> {target_ver}")
+                upgraded_npm_pkgs.add(pkg)
+                STATS["updated"] += 1
+            else:
+                err_txt = (up.stderr + "\n" + up.stdout).strip()
+                if COOLDOWN_DAYS > 0 and re.search(r"(?:ETARGET|ENOVERSIONS|with a date before)", err_txt, re.I):
+                    log(f"  -> [shield] deferred {pkg}@{target_ver}: transitive dependency younger than {COOLDOWN_DAYS}d cooldown")
+                    STATS["skipped"] += 1
+                else:
+                    log(f"  -> Failed to update {pkg} (exit {up.returncode}): {err_txt[:220]}")
+                    STATS["failed"] += 1
+        else:
+            STATS["up_to_date"] += 1
+
+    # 1b. Global pnpm packages (with native minimum-release-age cooldown)
+    pnpm_bin = shutil.which("pnpm")
+    if pnpm_bin:
+        pls = run_cmd([pnpm_bin, "ls", "-g", "--depth=0", "--json"], timeout=30, cwd=HOME)
+        pdeps = {}
+        if pls.stdout.strip():
+            try:
+                parsed = json.loads(pls.stdout)
+                if isinstance(parsed, list) and parsed:
+                    pdeps = parsed[0].get("dependencies", {}) or {}
+                elif isinstance(parsed, dict):
+                    pdeps = parsed.get("dependencies", {}) or {}
+            except Exception:
+                pass
+        if pdeps:
+            log(f"[pnpm global] {len(pdeps)} package(s): {', '.join(sorted(pdeps))}")
+            pnpm_cmd = [pnpm_bin, "update", "-g"]
+            if ALLOW_MAJOR:
+                pnpm_cmd.append("--latest")
+            if COOLDOWN_DAYS > 0:
+                pnpm_cmd.append(f"--config.minimum-release-age={COOLDOWN_DAYS * 1440}")
+            if DRY_RUN:
+                log(f"  -> [dry-run] would run `{' '.join(pnpm_cmd)}`")
+            else:
+                res = run_cmd(pnpm_cmd, timeout=300, cwd=HOME)
+                if res.returncode == 0:
+                    pls2 = run_cmd([pnpm_bin, "ls", "-g", "--depth=0", "--json"], timeout=30, cwd=HOME)
+                    pdeps2 = {}
+                    try:
+                        parsed2 = json.loads(pls2.stdout)
+                        pdeps2 = (parsed2[0] if isinstance(parsed2, list) and parsed2 else parsed2).get("dependencies", {}) or {}
+                    except Exception:
+                        pdeps2 = pdeps
+                    changed = [k for k in pdeps if pdeps.get(k, {}).get("version") != pdeps2.get(k, {}).get("version")]
+                    if changed:
+                        log(f"  -> Updated pnpm global: {', '.join(changed)}")
+                        STATS["updated"] += len(changed)
+                    else:
+                        log("  -> Already up to date.")
+                        STATS["up_to_date"] += len(pdeps)
+                else:
+                    log(f"  -> pnpm update -g failed: {res.stderr.strip()[:200]}")
+                    STATS["failed"] += 1
+
+    # 1c. Global Bun packages (with native minimum-release-age cooldown)
+    bun_bin = shutil.which("bun")
+    bun_pkg_json = os.path.join(HOME, ".bun", "install", "global", "package.json")
+    if bun_bin and os.path.isfile(bun_pkg_json):
+        try:
+            with open(bun_pkg_json, "r", encoding="utf-8") as f:
+                bdeps = json.load(f).get("dependencies", {}) or {}
+        except Exception:
+            bdeps = {}
+        if bdeps:
+            log(f"[Bun global] {len(bdeps)} package(s): {', '.join(sorted(bdeps))}")
+            bun_cmd = [bun_bin, "update", "-g"]
+            if ALLOW_MAJOR:
+                bun_cmd.append("--latest")
+            if COOLDOWN_DAYS > 0:
+                bun_cmd.append(f"--minimum-release-age={COOLDOWN_DAYS * 86400}")
+            if DRY_RUN:
+                log(f"  -> [dry-run] would run `{' '.join(bun_cmd)}`")
+            else:
+                res = run_cmd(bun_cmd, timeout=180, cwd=HOME)
+                if res.returncode == 0:
+                    with open(bun_pkg_json, "r", encoding="utf-8") as f:
+                        bdeps2 = json.load(f).get("dependencies", {}) or {}
+                    changed = [k for k in bdeps if bdeps.get(k) != bdeps2.get(k)]
+                    if changed:
+                        log(f"  -> Updated bun global: {', '.join(changed)}")
+                        STATS["updated"] += len(changed)
+                    else:
+                        log("  -> Already up to date.")
+                        STATS["up_to_date"] += len(bdeps)
+                else:
+                    log(f"  -> bun update -g failed: {res.stderr.strip()[:200]}")
+                    STATS["failed"] += 1
+
+    # 1d. All uv tools (PyPI-prechecked cooldown + no-downgrade + relative duration so uv-receipt.toml never freezes!)
+    uv_bin = shutil.which("uv")
+    uv_tools_before = parse_uv_tools()
+    if uv_bin and uv_tools_before:
+        desc_list = ", ".join(f"{k} {v}" for k, v in sorted(uv_tools_before.items()))
+        log(f"[uv tool] Installed ({len(uv_tools_before)}): {desc_list}")
+        for pkg, raw_ver in sorted(uv_tools_before.items()):
+            cur_ver = raw_ver.lstrip("v")
+            latest_ver, vtimes, err = query_pypi_release_times(pkg)
+            if err or not latest_ver:
+                log(f"  [uv tool] {pkg}: PyPI query failed ({err}); skipping.")
+                STATS["failed"] += 1
+                continue
+            target_ver, held_reason = select_safe_version(cur_ver, latest_ver, vtimes)
+            if held_reason:
+                log(f"  [uv tool] {pkg} ({cur_ver}): [shield] {held_reason}")
+                STATS["skipped"] += 1
+                continue
+            if target_ver == cur_ver:
+                log(f"  [uv tool] {pkg}: up to date ({cur_ver})")
+                STATS["up_to_date"] += 1
+                continue
+            uv_cmd = [uv_bin, "tool", "upgrade", pkg, "--no-progress", "--no-config"]
+            if COOLDOWN_DAYS > 0:
+                uv_cmd.extend(["--exclude-newer", f"{COOLDOWN_DAYS} days"])
+            else:
+                uv_cmd.extend(["--exclude-newer", "false"])
+            if DRY_RUN:
+                log(f"  -> [dry-run] would upgrade {pkg}: {cur_ver} -> {target_ver} (`{' '.join(uv_cmd)}`)")
+                continue
+            res = run_cmd(uv_cmd, timeout=300, cwd=HOME)
+            if res.returncode == 0:
+                after_map = parse_uv_tools()
+                new_v = (after_map.get(pkg) or raw_ver).lstrip("v")
+                if new_v != cur_ver:
+                    log(f"  -> Updated {pkg}: {cur_ver} -> {new_v}")
+                    STATS["updated"] += 1
+                else:
+                    log(f"  -> {pkg}: unchanged ({cur_ver})")
+                    STATS["up_to_date"] += 1
+            else:
+                out = strip_ansi((res.stdout + "\n" + res.stderr).strip())
+                log(f"  -> uv tool upgrade {pkg} failed (exit {res.returncode}): {out[-260:]}")
+                STATS["failed"] += 1
+
+    # 1e. All pipx packages (PyPI-prechecked cooldown + ALLOW_MAJOR + no-downgrade)
+    pipx_bin = shutil.which("pipx")
+    if pipx_bin:
+        pl = run_cmd([pipx_bin, "list", "--short"], timeout=30, cwd=HOME)
+        pipx_items = [ln.strip().split() for ln in pl.stdout.splitlines() if ln.strip()]
+        if pipx_items:
+            log(f"[pipx] Installed ({len(pipx_items)}): {', '.join(' '.join(x) for x in pipx_items)}")
+            for parts in pipx_items:
+                pkg = parts[0]
+                cur_ver = parts[1].lstrip("v") if len(parts) >= 2 else "unknown"
+                latest_ver, vtimes, err = query_pypi_release_times(pkg)
+                if err or not latest_ver:
+                    log(f"  [pipx] {pkg}: PyPI query failed ({err}); skipping.")
+                    STATS["failed"] += 1
+                    continue
+                target_ver, held_reason = select_safe_version(cur_ver, latest_ver, vtimes)
+                if held_reason:
+                    log(f"  [pipx] {pkg} ({cur_ver}): [shield] {held_reason}")
+                    STATS["skipped"] += 1
+                    continue
+                if target_ver == cur_ver:
+                    log(f"  [pipx] {pkg}: up to date ({cur_ver})")
+                    STATS["up_to_date"] += 1
+                    continue
+                if DRY_RUN:
+                    log(f"  -> [dry-run] would run `pipx upgrade {pkg}` ({cur_ver} -> {target_ver})")
+                    continue
+                res = run_cmd([pipx_bin, "upgrade", pkg], timeout=300, cwd=HOME)
+                out = strip_ansi((res.stdout + "\n" + res.stderr).strip())
+                if res.returncode == 0:
+                    if re.search(r"upgraded package ", out, re.I):
+                        log(f"  -> Upgraded pipx {pkg} ({cur_ver} -> {target_ver})")
+                        STATS["updated"] += 1
+                    else:
+                        log(f"  -> {pkg}: already up to date ({cur_ver})")
+                        STATS["up_to_date"] += 1
+                else:
+                    log(f"  -> pipx upgrade {pkg} failed (exit {res.returncode}): {out[-240:]}")
+                    STATS["failed"] += 1
+
+    # 1f. Pre-warm & auto-update npx MCP caches (cooldown + ALLOW_MAJOR + strict no-downgrade)
+    npx_bin = shutil.which("npx")
+    if npx_groups and npx_bin:
+        npx_cache_root = get_npx_cache_dir(primary_npm)
+        tmp_cwd = tempfile.gettempdir()
+        for grp in sorted(npx_groups):
+            label = " + ".join(grp)
+            cache_hash, before_vers = read_npx_group_versions(npx_cache_root, grp)
+
+            # Pre-check single-package @latest/unpinned specs to prevent silent cache downgrades & respect ALLOW_MAJOR
+            if len(grp) == 1 and primary_npm:
+                spec = grp[0]
+                pkg_name = pkg_name_from_spec(spec)
+                cached_ver = before_vers.get(pkg_name)
+                is_floating = (spec == pkg_name) or spec.endswith("@latest")
+                if is_floating and cached_ver and cached_ver != "unknown":
+                    vres = run_cmd([primary_npm, "view", pkg_name, "time", "dist-tags", "--json"], timeout=60, cwd=HOME)
+                    if vres.returncode == 0 and vres.stdout.strip():
+                        try:
+                            meta = json.loads(vres.stdout)
+                            latest_ver = str((meta.get("dist-tags") or {}).get("latest") or "").strip()
+                            vtimes = {k: parse_iso_utc(v) for k, v in (meta.get("time") or {}).items()}
+                            target_ver, held_reason = select_safe_version(cached_ver, latest_ver, vtimes)
+                            if held_reason:
+                                log(f"[npx cache] {pkg_name}@{cached_ver}: [shield] {held_reason}")
+                                STATS["skipped"] += 1
+                                continue
+                            if target_ver == cached_ver:
+                                log(f"[npx cache] Ready: {pkg_name}@{cached_ver} (cache {cache_hash})")
+                                STATS["up_to_date"] += 1
+                                continue
+                        except Exception:
+                            pass
+
+            if DRY_RUN:
+                log(f"[npx cache] [dry-run] would refresh {label} (min-release-age={COOLDOWN_DAYS}d)")
+                continue
+            cmd = [npx_bin, "-y"] + [f"--package={s}" for s in grp] + ["-c", "true"]
+            npx_env = os.environ.copy()
+            if COOLDOWN_DAYS > 0:
+                npx_env["npm_config_min_release_age"] = str(COOLDOWN_DAYS)
+            res = run_cmd(cmd, env=npx_env, timeout=180, cwd=tmp_cwd)
+            if res.returncode == 0:
+                _, after_vers = read_npx_group_versions(npx_cache_root, grp)
+                ver_str = ", ".join(f"{k}@{v}" for k, v in sorted(after_vers.items())) or label
+                if before_vers and after_vers != before_vers:
+                    log(f"[npx cache] Updated {label}: {before_vers} -> {after_vers} (cache {cache_hash})")
+                    STATS["updated"] += 1
+                else:
+                    log(f"[npx cache] Ready: {ver_str} (cache {cache_hash})")
+                    STATS["up_to_date"] += 1
+            else:
+                err_txt = (res.stderr + "\n" + res.stdout).strip()
+                if COOLDOWN_DAYS > 0 and re.search(r"(?:ETARGET|ENOVERSIONS|with a date before)", err_txt, re.I):
+                    log(f"[npx cache] [shield] deferred {label}: younger than {COOLDOWN_DAYS}d cooldown")
+                    STATS["skipped"] += 1
+                else:
+                    log(f"[npx cache] Failed refreshing {label}: {err_txt[:220]}")
+                    STATS["failed"] += 1
+
+    # 1g. Refresh uvx MCP caches (using valid `--refresh` + relative cooldown duration)
+    uvx_bin = shutil.which("uvx")
+    if uvx_pkgs and uvx_bin:
+        for spec in sorted(uvx_pkgs):
+            base_pkg = pkg_name_from_spec(spec)
+            if base_pkg in uv_tools_before:
+                log(f"[uvx cache] {spec}: already managed by `uv tool`; skipping duplicate refresh.")
+                continue
+            if DRY_RUN:
+                log(f"[uvx cache] [dry-run] would refresh {spec} (exclude-newer={COOLDOWN_DAYS}d)")
+                continue
+            refresh_spec = spec if ("@" in spec or "==" in spec) else f"{spec}@latest"
+            uvx_cmd = [uvx_bin, "--refresh", "--no-config"]
+            if COOLDOWN_DAYS > 0:
+                uvx_cmd.extend(["--exclude-newer", f"{COOLDOWN_DAYS} days"])
+            uvx_cmd.extend(["--from", refresh_spec, "python", "-c", ""])
+            res = run_cmd(uvx_cmd, timeout=180, cwd=HOME)
+            if res.returncode == 0:
+                log(f"[uvx cache] Refreshed {refresh_spec}")
+                STATS["up_to_date"] += 1
+            else:
+                log(f"[uvx cache] Failed refreshing {refresh_spec}: {res.stderr.strip()[:220]}")
+                STATS["failed"] += 1
+
+    # 1h. Docker MCP images (if any MCP uses `docker run ... <image>` and daemon is running)
+    docker_bin = shutil.which("docker")
+    if docker_images and docker_bin:
+        if DRY_RUN:
+            for img in sorted(docker_images):
+                log(f"[docker MCP] [dry-run] would pull {img}")
+        else:
+            ping = run_cmd([docker_bin, "info"], timeout=10, cwd=HOME)
+            if ping.returncode != 0:
+                log("[docker MCP] Docker daemon not running; skipping image pulls.")
+                STATS["skipped"] += len(docker_images)
+            else:
+                for img in sorted(docker_images):
+                    res = run_cmd([docker_bin, "pull", img], timeout=300, cwd=HOME)
+                    if res.returncode == 0:
+                        if "Downloaded newer image" in res.stdout:
+                            log(f"[docker MCP] Updated {img}")
+                            STATS["updated"] += 1
+                        else:
+                            log(f"[docker MCP] Up to date: {img}")
+                            STATS["up_to_date"] += 1
+                    else:
+                        log(f"[docker MCP] Failed pulling {img}: {res.stderr.strip()[:200]}")
+                        STATS["failed"] += 1
+
+    return brew_formulae, brew_casks, upgraded_npm_pkgs
+
+
+def read_extra_brew_allowlist():
+    path = os.path.join(HOME, ".config", "mcp-autoupdate", "extra-brew.txt")
+    extra = set()
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for ln in f:
+                    s = ln.strip()
+                    if s and not s.startswith("#"):
+                        extra.add(s)
+        except OSError:
+            pass
+    return extra
+
+
+def is_agent_or_dev_cli_match(name, desc):
+    name_pat = r"(^agent-|mcp|codex|claude|gemini|opencode|aider|ollama|goose|qwen|cursor|googleworkspace|gcloud|^gh$|^glab$|topgrade|playwright)"
+    desc_pat = r"(ai\s+\w*\s*agent|coding\s+agent|ai\s+coding|ai\s+pair|large\s+language\s+model|\bllm\b|model\s+context\s+protocol|mcp\s+server|openai|anthropic|gemini\s+ai|google\s+cloud)"
+    return bool(re.search(name_pat, name or "", re.I) or re.search(desc_pat, desc or "", re.I))
+
+
+def phase_2_homebrew_agent_clis(brew_from_mcp_formulae, brew_from_mcp_casks):
+    log("\n--- [Phase 2] Homebrew Agent / MCP / Dev-Workflow Formulae & CLI Casks ---")
+    brew_bin = shutil.which("brew")
+    if not brew_bin:
+        log("[skip] brew not found.")
+        return
+
+    disc_formulae = set(brew_from_mcp_formulae)
+    disc_casks = set(brew_from_mcp_casks)
+    extra = read_extra_brew_allowlist()
+
+    # Discover Homebrew formulae/casks referenced by any installed SKILL.md
+    for bin_name in discover_skill_referenced_binaries():
+        kind, name = resolve_brew_from_binary(bin_name)
+        if kind == "formula" and name not in BREW_BASE_RUNTIMES and not name.startswith("python@"):
+            disc_formulae.add(name)
+        elif kind == "cask" and name not in BREW_BASE_RUNTIMES:
+            disc_casks.add(name)
+
+    env = os.environ.copy()
+    env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    leaves_res = run_cmd([brew_bin, "leaves"], env=env, timeout=45, cwd=HOME)
+    info_res = run_cmd([brew_bin, "info", "--installed", "--json=v2"], env=env, timeout=90, cwd=HOME)
+
+    if leaves_res.returncode != 0 or info_res.returncode != 0:
+        log(f"[brew] Failed querying installed packages (leaves={leaves_res.returncode}, info={info_res.returncode})")
+        STATS["failed"] += 1
+        return
+
+    installed_formulae = {}
+    installed_cli_casks = {}
+    leaves = set(leaves_res.stdout.split())
+    try:
+        info = json.loads(info_res.stdout)
+    except Exception as exc:
+        log(f"[brew] Failed parsing `brew info` JSON: {exc}")
+        STATS["failed"] += 1
+        return
+
+    for f in info.get("formulae", []):
+        name = f.get("name", "")
+        desc = f.get("desc") or ""
+        inst = f.get("installed") or []
+        if not inst:
+            continue
+        installed_formulae[name] = inst[-1].get("version", "unknown")
+        if name in extra or (name in leaves and is_agent_or_dev_cli_match(name, desc)):
+            disc_formulae.add(name)
+
+    for c in info.get("casks", []):
+        token = c.get("token", "")
+        desc = c.get("desc") or ""
+        ver = c.get("installed") or "unknown"
+        arts = {list(a.keys())[0] for a in (c.get("artifacts") or []) if isinstance(a, dict)}
+        # Strictly CLI-only casks (has binary, NO GUI .app or .pkg installer) unless explicitly in extra-brew.txt
+        is_cli_cask = ("binary" in arts) and ("app" not in arts) and ("pkg" not in arts)
+        if is_cli_cask or token in extra:
+            installed_cli_casks[token] = ver
+            if token in extra or is_agent_or_dev_cli_match(token, desc):
+                disc_casks.add(token)
+
+    disc_formulae = sorted(f for f in disc_formulae if f in installed_formulae)
+    disc_casks = sorted(c for c in disc_casks if c in installed_cli_casks)
+    log(
+        f"Discovered {len(disc_formulae)} formula(e) [{', '.join(disc_formulae) or 'none'}] "
+        f"and {len(disc_casks)} CLI cask(s) [{', '.join(disc_casks) or 'none'}]."
+    )
+
+    if DRY_RUN:
+        for f in disc_formulae:
+            log(f"  -> [dry-run] formula {f} (current={installed_formulae[f]})")
+        for c in disc_casks:
+            log(f"  -> [dry-run] CLI cask {c} (current={installed_cli_casks[c]})")
+        return
+
+    log("[brew] Running `brew update --quiet` ...")
+    upd = run_cmd([brew_bin, "update", "--quiet"], timeout=240, cwd=HOME)
+    if upd.returncode != 0:
+        log(f"[brew] brew update failed (exit {upd.returncode}): {upd.stderr.strip()[:220]}")
+        STATS["failed"] += 1
+
+    upgraded_formulae = set()
+    # Check & upgrade formulae (CRITICAL: `brew outdated <names>` exits 1 when ≥1 formula is outdated!)
+    if disc_formulae:
+        out_res = run_cmd([brew_bin, "outdated", "--formula", "--json=v2"] + disc_formulae, env=env, timeout=90, cwd=HOME)
+        if out_res.returncode not in (0, 1) or not out_res.stdout.strip():
+            log(f"[brew] brew outdated --formula failed (exit {out_res.returncode}): {out_res.stderr.strip()[:220]}")
+            STATS["failed"] += 1
+        else:
+            try:
+                outdated_f = [f["name"] for f in json.loads(out_res.stdout).get("formulae", [])]
+            except Exception as exc:
+                log(f"[brew] Failed parsing outdated formulae JSON: {exc}")
+                STATS["failed"] += 1
+                outdated_f = []
+            if not outdated_f:
+                log(f"[brew] All {len(disc_formulae)} formula(e) are up to date.")
+                STATS["up_to_date"] += len(disc_formulae)
+            else:
+                STATS["up_to_date"] += len(disc_formulae) - len(outdated_f)
+                for fname in outdated_f:
+                    log(f"[brew] Upgrading formula {fname} ...")
+                    upg = run_cmd([brew_bin, "upgrade", "--formula", fname], env=env, timeout=600, cwd=HOME)
+                    if upg.returncode == 0:
+                        log(f"  -> Upgraded formula {fname}")
+                        upgraded_formulae.add(fname)
+                        STATS["updated"] += 1
+                    else:
+                        log(f"  -> Failed upgrading formula {fname} (exit {upg.returncode}): {upg.stderr.strip()[:220]}")
+                        STATS["failed"] += 1
+
+    # Check & upgrade CLI casks (`--greedy` covers auto_updates=true casks like gcloud-cli)
+    if disc_casks:
+        out_c = run_cmd([brew_bin, "outdated", "--cask", "--greedy", "--json=v2"] + disc_casks, env=env, timeout=90, cwd=HOME)
+        if out_c.returncode not in (0, 1) or not out_c.stdout.strip():
+            log(f"[brew] brew outdated --cask failed (exit {out_c.returncode}): {out_c.stderr.strip()[:220]}")
+            STATS["failed"] += 1
+        else:
+            try:
+                outdated_c = [c["name"] for c in json.loads(out_c.stdout).get("casks", [])]
+            except Exception as exc:
+                log(f"[brew] Failed parsing outdated casks JSON: {exc}")
+                STATS["failed"] += 1
+                outdated_c = []
+            if not outdated_c:
+                log(f"[brew] All {len(disc_casks)} CLI cask(s) are up to date.")
+                STATS["up_to_date"] += len(disc_casks)
+            else:
+                STATS["up_to_date"] += len(disc_casks) - len(outdated_c)
+                for cname in outdated_c:
+                    log(f"[brew] Upgrading CLI cask {cname} ...")
+                    upg = run_cmd([brew_bin, "upgrade", "--cask", "--greedy", cname], env=env, timeout=600, cwd=HOME)
+                    if upg.returncode == 0:
+                        log(f"  -> Upgraded CLI cask {cname}")
+                        STATS["updated"] += 1
+                    else:
+                        log(f"  -> Failed upgrading CLI cask {cname} (exit {upg.returncode}): {upg.stderr.strip()[:220]}")
+                        STATS["failed"] += 1
+
+    # Post-upgrade Chrome for Testing runtime check via `agent-browser doctor --offline --quick --json`
+    ab_bin = shutil.which("agent-browser")
+    if ab_bin:
+        chrome_ok = True
+        doc = run_cmd([ab_bin, "doctor", "--offline", "--quick", "--json"], timeout=30, cwd=HOME)
+        if doc.returncode == 0 and doc.stdout.strip():
+            try:
+                checks = json.loads(doc.stdout).get("checks", [])
+                chrome_checks = [c for c in checks if c.get("category") == "Chrome" and c.get("id") == "chrome.installed"]
+                if chrome_checks and any(c.get("status") != "pass" for c in chrome_checks):
+                    chrome_ok = False
+            except Exception:
+                pass
+        if ("agent-browser" in upgraded_formulae) or (not chrome_ok):
+            log("[agent-browser] Syncing Chrome for Testing runtime (`agent-browser install`) ...")
+            res = run_cmd([ab_bin, "install"], timeout=300, cwd=HOME)
+            if res.returncode == 0:
+                log("  -> Chrome for Testing runtime synced.")
+            else:
+                log(f"  -> agent-browser install failed: {res.stderr.strip()[:220]}")
+                STATS["failed"] += 1
+
+
+def phase_3_native_agent_clis():
+    log("\n--- [Phase 3] Native Self-Updating Agent CLIs (claude / agy / cursor-agent / orca) ---")
+    native_updaters = [
+        ("claude", ["claude", "update"], 180),
+        ("agy", ["agy", "update"], 180),
+        ("cursor-agent", ["cursor-agent", "update"], 180),
+        ("orca-skills", ["orca", "skills", "update", "--all", "--json"], 120),
+    ]
+    for label, cmd, timeout in native_updaters:
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
+        if DRY_RUN:
+            log(f"[native] [dry-run] would run `{' '.join(cmd)}` ({exe})")
+            continue
+        res = run_cmd([exe] + cmd[1:], timeout=timeout, cwd=HOME)
+        out = strip_ansi((res.stdout + "\n" + res.stderr).strip())
+        if label == "orca-skills":
+            if res.returncode == 0:
+                try:
+                    data = json.loads(res.stdout)
+                    changed = data.get("updated") or data.get("changed") or []
+                    if changed:
+                        log(f"[native] orca skills updated: {changed}")
+                        STATS["updated"] += 1
+                    else:
+                        log("[native] orca skills: up to date.")
+                        STATS["up_to_date"] += 1
+                except Exception:
+                    log("[native] orca skills checked.")
+                    STATS["up_to_date"] += 1
+            else:
+                log(f"[native] orca skills update failed (exit {res.returncode}): {out[-220:]}")
+                STATS["failed"] += 1
+            continue
+
+        if res.returncode == 0:
+            low = out.lower()
+            if any(k in low for k in ("already up to date", "up-to-date", "latest version", "no update")):
+                log(f"[native] {label}: up to date.")
+                STATS["up_to_date"] += 1
+            elif any(k in low for k in ("updated", "upgraded", "installed", "update successful")):
+                last_line = [l.strip() for l in out.splitlines() if l.strip()][-1] if out else "updated"
+                log(f"[native] {label}: {last_line[:160]}")
+                STATS["updated"] += 1
+            else:
+                last_line = [l.strip() for l in out.splitlines() if l.strip()][-1] if out else "ok"
+                log(f"[native] {label}: {last_line[:160]}")
+                STATS["up_to_date"] += 1
+        else:
+            log(f"[native] {label} update failed (exit {res.returncode}): {out[-220:]}")
+            STATS["failed"] += 1
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sync_cli_managed_skills():
+    """Keep CLI-bundled skills (graphify, rea-agents) synchronized with their installed packages."""
+    # 1. graphify skill version check & sync
+    graphify_bin = shutil.which("graphify")
+    uv_tools = parse_uv_tools()
+    graphify_pkg_ver = (uv_tools.get("graphifyy") or "").lstrip("v")
+    graphify_skill_ver_file = os.path.join(HOME, ".agents", "skills", "graphify", ".graphify_version")
+    if graphify_bin and graphify_pkg_ver and os.path.isfile(graphify_skill_ver_file):
+        try:
+            with open(graphify_skill_ver_file, "r", encoding="utf-8") as f:
+                skill_ver = f.read().strip().lstrip("v")
+        except OSError:
+            skill_ver = ""
+        if skill_ver != graphify_pkg_ver:
+            if DRY_RUN:
+                log(f"[skill-sync] [dry-run] graphify skill drift ({skill_ver} != {graphify_pkg_ver}); would run `graphify install --platform agents`")
+            else:
+                res = run_cmd([graphify_bin, "install", "--platform", "agents"], timeout=60, cwd=HOME)
+                if res.returncode == 0:
+                    log(f"[skill-sync] Synced graphify skill: {skill_ver} -> {graphify_pkg_ver}")
+                    STATS["updated"] += 1
+                else:
+                    log(f"[skill-sync] Failed syncing graphify skill: {res.stderr.strip()[:200]}")
+                    STATS["failed"] += 1
+
+    # 2. rea-agents bundled skill sync (to rea-toolkit & ~/.claude/skills without touching mcp_config.json)
+    rea_bin = shutil.which("rea")
+    if rea_bin:
+        rea_real = os.path.realpath(rea_bin)
+        m = re.match(r"^(.+/node_modules/rea-agents)/", rea_real)
+        if m:
+            src_skill_dir = os.path.join(m.group(1), "skills", "reverse-engineer-anything")
+            src_md = os.path.join(src_skill_dir, "SKILL.md")
+            if os.path.isfile(src_md):
+                src_hash = file_sha256(src_md)
+                targets = [
+                    os.path.join(HOME, ".gemini", "config", "plugins", "rea-toolkit", "skills", "reverse-engineer-anything"),
+                    os.path.join(HOME, ".claude", "skills", "reverse-engineer-anything"),
+                ]
+                for tdir in targets:
+                    tmd = os.path.join(tdir, "SKILL.md")
+                    if os.path.isfile(tmd) and not os.path.islink(tdir) and file_sha256(tmd) != src_hash:
+                        if DRY_RUN:
+                            log(f"[skill-sync] [dry-run] rea skill drift at {rel_home(tdir)}; would sync from rea-agents")
+                        else:
+                            shutil.copytree(src_skill_dir, tdir, dirs_exist_ok=True)
+                            log(f"[skill-sync] Synced rea skill to {rel_home(tdir)}")
+                            STATS["updated"] += 1
+
+
+def audit_skill_drift():
+    """Detect non-symlink duplicate skill copies in client dirs diverging from ~/.agents/skills."""
+    canonical_root = os.path.join(HOME, ".agents", "skills")
+    if not os.path.isdir(canonical_root):
+        return
+    client_roots = [
+        os.path.join(HOME, ".claude", "skills"),
+        os.path.join(HOME, ".gemini", "config", "skills"),
+        os.path.join(HOME, ".codex", "skills"),
+    ]
+    drifted = []
+    for croot in client_roots:
+        if not os.path.isdir(croot):
+            continue
+        for entry in sorted(os.listdir(croot)):
+            cpath = os.path.join(croot, entry)
+            apath = os.path.join(canonical_root, entry)
+            if os.path.islink(cpath) or not os.path.isdir(cpath) or not os.path.isdir(apath):
+                continue
+            cmd = os.path.join(cpath, "SKILL.md")
+            amd = os.path.join(apath, "SKILL.md")
+            if os.path.isfile(cmd) and os.path.isfile(amd) and file_sha256(cmd) != file_sha256(amd):
+                drifted.append(rel_home(cpath))
+    if drifted:
+        log(f"[drift] Non-symlink skill copy diverged from ~/.agents/skills: {', '.join(drifted)}")
+
+
+def phase_4_skills_sh():
+    log("\n--- [Phase 4] Global skills.sh Skills + CLI-Managed Skill Sync ---")
+    lock_path = os.path.join(HOME, ".agents", ".skill-lock.json")
+    npx_bin = shutil.which("npx")
+    if os.path.isfile(lock_path) and npx_bin:
+        try:
+            with open(lock_path, "r", encoding="utf-8") as f:
+                count = len(json.load(f).get("skills", {}))
+        except Exception:
+            count = 0
+        log(f"Tracked global skills in .skill-lock.json: {count}")
+        if DRY_RUN:
+            log("  -> [dry-run] would run `npx -y skills@latest update -g -y`")
+        else:
+            skills_env = os.environ.copy()
+            if COOLDOWN_DAYS > 0:
+                skills_env["npm_config_min_release_age"] = str(COOLDOWN_DAYS)
+            res = run_cmd([npx_bin, "-y", "skills@latest", "update", "-g", "-y"], env=skills_env, timeout=360, cwd=HOME)
+            out = strip_ansi((res.stdout + "\n" + res.stderr).strip())
+            if res.returncode == 0:
+                for ln in out.splitlines():
+                    clean = ln.strip()
+                    if clean and any(k in clean for k in ("Updated", "updated", "up to date", "Warning", "Skipping", "Failed", "✗", "✓", "↑")):
+                        log(f"  {clean}")
+                m_cnt = re.search(r"Updated\s+(\d+)\s+skill", out)
+                if m_cnt:
+                    STATS["updated"] += int(m_cnt.group(1))
+                elif "all global skills are up to date" in out.lower() or "no updates" in out.lower():
+                    STATS["up_to_date"] += 1
+                else:
+                    STATS["up_to_date"] += 1
+                if "✗" in out or "rate limit" in out.lower():
+                    STATS["failed"] += 1
+            else:
+                log(f"[skills.sh] Failed (exit {res.returncode}): {out[-400:]}")
+                STATS["failed"] += 1
+    else:
+        log("[skip] No global .skill-lock.json or npx unavailable.")
+
+    sync_cli_managed_skills()
+    audit_skill_drift()
+
+
+def phase_5_git_customizations():
+    log("\n--- [Phase 5] Git-Cloned Plugins, Skills & Rules (All Clients, Symlink-Safe) ---")
+    git_bin = shutil.which("git")
+    if not git_bin:
+        log("[skip] git not found.")
+        return
+
+    roots = [
+        os.path.join(HOME, ".agents", "skills"),
+        os.path.join(HOME, "agent-library", "skills"),
+        os.path.join(HOME, ".gemini", "config", "skills"),
+        os.path.join(HOME, ".gemini", "config", "plugins"),
+        os.path.join(HOME, ".gemini", "config", "rules"),
+        os.path.join(HOME, ".claude", "skills"),
+        os.path.join(HOME, ".claude", "plugins"),
+        os.path.join(HOME, ".codex", "skills"),
+        os.path.join(HOME, ".codex", "plugins"),
+        os.path.join(HOME, ".codex", "vendor_imports"),
+        os.path.join(HOME, ".cursor", "skills"),
+    ]
+    # Skip plugin caches & Claude marketplaces (managed natively or versioned snapshots)
+    excluded_prefixes = (
+        os.path.realpath(os.path.join(HOME, ".claude", "plugins", "cache")),
+        os.path.realpath(os.path.join(HOME, ".claude", "plugins", "marketplaces")),
+        os.path.realpath(os.path.join(HOME, ".codex", "plugins", "cache")),
+    )
+
+    repos = []
+    seen_repos = set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        seen_dirs = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            real_dir = os.path.realpath(dirpath)
+            if any(real_dir == ex or real_dir.startswith(ex + "/") for ex in excluded_prefixes):
+                dirnames[:] = []
+                continue
+            try:
+                st = os.stat(dirpath)
+                ino_key = (st.st_dev, st.st_ino)
+            except OSError:
+                dirnames[:] = []
+                continue
+            if ino_key in seen_dirs:
+                dirnames[:] = []
+                continue
+            seen_dirs.add(ino_key)
+
+            if ".git" in dirnames or ".git" in filenames:
+                if real_dir not in seen_repos:
+                    seen_repos.add(real_dir)
+                    repos.append(real_dir)
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in ("node_modules", ".venv", "venv", "__pycache__", "dist", "build")
+            ]
+
+    log(f"Discovered {len(repos)} git-backed customization repo(s).")
+    for repo in sorted(repos):
+        label = rel_home(repo)
+        st = run_cmd([git_bin, "-C", repo, "status", "--porcelain"], timeout=30)
+        if st.returncode != 0:
+            log(f"[git] {label}: status check failed; skipping.")
+            STATS["failed"] += 1
+            continue
+        dirty_lines = [
+            ln for ln in st.stdout.splitlines()
+            if ln.strip() and not ln.strip().endswith(".DS_Store")
+        ]
+        if dirty_lines:
+            log(f"[git] {label}: local uncommitted changes ({len(dirty_lines)} file(s)); skipping safely.")
+            STATS["skipped"] += 1
+            continue
+        up = run_cmd(
+            [git_bin, "-C", repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            timeout=15,
+        )
+        if up.returncode != 0:
+            log(f"[git] {label}: no upstream tracking branch; skipping.")
+            STATS["skipped"] += 1
+            continue
+
+        before_sha = run_cmd([git_bin, "-C", repo, "rev-parse", "--short", "HEAD"], timeout=15).stdout.strip()
+        if DRY_RUN:
+            log(f"[git] [dry-run] would fast-forward {label} ({before_sha} <- {up.stdout.strip()})")
+            continue
+
+        pull = run_cmd([git_bin, "-C", repo, "pull", "--ff-only", "--quiet"], timeout=120)
+        if pull.returncode != 0:
+            log(f"[git] {label}: pull --ff-only failed: {pull.stderr.strip()[:220]}")
+            STATS["failed"] += 1
+            continue
+        after_sha = run_cmd([git_bin, "-C", repo, "rev-parse", "--short", "HEAD"], timeout=15).stdout.strip()
+        if after_sha != before_sha:
+            log(f"[git] {label}: updated {before_sha} -> {after_sha}")
+            STATS["updated"] += 1
+        else:
+            log(f"[git] {label}: up to date ({before_sha})")
+            STATS["up_to_date"] += 1
+
+
+def phase_6_claude_plugins():
+    log("\n--- [Phase 6] Claude Code Marketplaces & Plugins ---")
+    claude_bin = shutil.which("claude")
+    installed_path = os.path.join(HOME, ".claude", "plugins", "installed_plugins.json")
+    if not claude_bin or not os.path.isfile(installed_path):
+        log("[skip] claude CLI or installed_plugins.json not found.")
+        return
+
+    try:
+        with open(installed_path, "r", encoding="utf-8") as f:
+            plugins = json.load(f).get("plugins", {})
+    except Exception as exc:
+        log(f"[warn] Could not read {rel_home(installed_path)}: {exc}")
+        STATS["failed"] += 1
+        return
+
+    targets = []
+    for pid, entries in sorted(plugins.items()):
+        if not isinstance(entries, list):
+            continue
+        scopes = sorted({e.get("scope", "user") for e in entries if isinstance(e, dict)})
+        for scope in scopes:
+            targets.append((pid, scope))
+
+    log(f"Discovered {len(targets)} installed Claude plugin target(s).")
+    if DRY_RUN:
+        log("  -> [dry-run] would refresh marketplaces and update all installed plugins via `--json`")
+        return
+
+    mp = run_cmd([claude_bin, "plugin", "marketplace", "update"], timeout=180, cwd=HOME)
+    if mp.returncode != 0:
+        log(f"[claude] Marketplace update FAILED (exit {mp.returncode}): {strip_ansi(mp.stderr).strip()[:220]}")
+        STATS["failed"] += 1
+        return
+    log("[claude] Marketplaces refreshed.")
+
+    for pid, scope in targets:
+        res = run_cmd([claude_bin, "plugin", "update", pid, "--scope", scope, "--json"], timeout=120, cwd=HOME)
+        raw_out = strip_ansi(res.stdout).strip()
+        parsed = None
+        for ln in reversed(raw_out.splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    parsed = json.loads(ln)
+                    break
+                except Exception:
+                    pass
+        if isinstance(parsed, dict):
+            if parsed.get("shownCommand"):
+                log(f"[claude] {pid} ({scope}): requires manual approval for marketplace command; skipped safely.")
+                STATS["skipped"] += 1
+                continue
+            outcome = parsed.get("updateOutcome") or parsed.get("outcome")
+            if outcome == "updated":
+                log(f"[claude] {pid} ({scope}): updated {parsed.get('oldVersion')} -> {parsed.get('newVersion')}")
+                STATS["updated"] += 1
+            elif outcome in ("up_to_date", "ok"):
+                STATS["up_to_date"] += 1
+            else:
+                log(f"[claude] {pid} ({scope}): {parsed.get('message') or outcome}")
+                STATS["failed"] += 1
+        elif res.returncode == 0:
+            STATS["up_to_date"] += 1
+        else:
+            err = strip_ansi((res.stdout + "\n" + res.stderr).strip())
+            log(f"[claude] {pid} ({scope}): failed (exit {res.returncode}): {err[-200:]}")
+            STATS["failed"] += 1
+
+
+def phase_0_apfs_snapshot():
+    log("\n--- [Phase 0] Pre-Update APFS Local Rollback Snapshot ---")
+    snap_bin = shutil.which("mac-snapshot")
+    if not snap_bin:
+        log("[skip] mac-snapshot CLI not found.")
+        return
+    if DRY_RUN:
+        log("  -> [dry-run] would run `mac-snapshot create --reason mcp-autoupdate --min-interval-hours 12 --keep 7 --json`")
+        return
+    res = run_cmd(
+        [snap_bin, "create", "--reason", "mcp-autoupdate", "--min-interval-hours", "12", "--keep", "7", "--json"],
+        timeout=45,
+        cwd=HOME,
+    )
+    if res.returncode == 0:
+        try:
+            d = json.loads(res.stdout)
+            if d.get("action") == "created":
+                log(f"[snapshot] Created APFS rollback point: {d.get('date')} (pruned={len(d.get('pruned') or [])})")
+            else:
+                log(f"[snapshot] Recent APFS snapshot already present: {d.get('latest')} ({d.get('ageHours')}h ago)")
+        except Exception:
+            log("[snapshot] APFS rollback snapshot check completed.")
+    else:
+        err_msg = ""
+        if res.stdout.strip():
+            try:
+                err_msg = str(json.loads(res.stdout).get("error") or "")
+            except Exception:
+                err_msg = res.stdout.strip()
+        if not err_msg:
+            err_msg = res.stderr.strip()
+        log(f"[snapshot] Warning: APFS snapshot failed (exit {res.returncode}): {err_msg[:200]}")
+
+
+def phase_7_mcproute_sync():
+    log("\n--- [Phase 7] mcproute Registry Auto-Sync ---")
+    mcproute_bin = shutil.which("mcproute")
+    if not mcproute_bin:
+        log("[skip] mcproute CLI not found.")
+        return
+    if DRY_RUN:
+        log("  -> [dry-run] would run `mcproute sync --json`")
+        return
+    res = run_cmd([mcproute_bin, "sync", "--json"], timeout=60, cwd=HOME)
+    if res.returncode == 0:
+        log("[mcproute] Synced discovered global/plugin MCPs cleanly.")
+    else:
+        log(f"[mcproute] Sync failed (exit {res.returncode}): {res.stderr.strip()[:220]}")
+        STATS["failed"] += 1
+
+
+def main():
+    global LOG_FH
+    lock_fh = None
+    if not DRY_RUN:
+        lock_fh = acquire_lock()
+        if lock_fh is None:
+            sys.stderr.write("[skip] Another mcp-autoupdate instance is already running.\n")
+            return 0
+        LOG_FH = open_rotated_log()
+
+    now_str = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+    log(
+        f"=== Agent & MCP Auto-Update v2.2 started at {now_str} "
+        f"(dry_run={int(DRY_RUN)}, python={sys.version.split()[0]}, "
+        f"cooldown={COOLDOWN_DAYS}d [npm/npx/pnpm/bun/uv/pipx], allow_major={int(ALLOW_MAJOR)}) ==="
+    )
+    if NVM_WARN:
+        log(NVM_WARN)
+
+    try:
+        if not DRY_RUN and not wait_for_network(max_wait_sec=90):
+            log("[skip] Network/HTTPS unavailable after 90s; skipping update run.")
+            return 0
+
+        phase_0_apfs_snapshot()
+        entries = load_all_mcp_servers()
+        brew_f, brew_c, _upgraded_npm = phase_1_mcp_and_toolchains(entries)
+        phase_2_homebrew_agent_clis(brew_f, brew_c)
+        phase_3_native_agent_clis()
+        phase_4_skills_sh()
+        phase_5_git_customizations()
+        phase_6_claude_plugins()
+        phase_7_mcproute_sync()
+
+        summary = (
+            f"Summary: updated={STATS['updated']}, up_to_date={STATS['up_to_date']}, "
+            f"skipped={STATS['skipped']}, failed={STATS['failed']}"
+        )
+        log(f"\n{summary}")
+        end_str = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        log(f"=== Agent & MCP Auto-Update v2.2 finished at {end_str} ===")
+
+        if STATS["failed"] > 0:
+            notify_failure(summary)
+            return 1
+        return 0
+    finally:
+        if LOG_FH is not None:
+            try:
+                LOG_FH.close()
+            except Exception:
+                pass
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+PY_RC=$?
+exit "$PY_RC"
