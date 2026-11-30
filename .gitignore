@@ -1,0 +1,22 @@
+# macOS & OS artifacts
+.DS_Store
+*.swp
+*~
+
+# Python & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets, keys, & runtime logs (NEVER commit)
+.env
+.env.*
+!.env.example
+.encryption-key
+*.key
+*.pem
+*.log
+*.lock
+audit.jsonl
+history.jsonl
+*.bak
