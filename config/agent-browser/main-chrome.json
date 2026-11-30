@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-browser.dev/schema.json",
+  "session": "main-chrome",
+  "autoConnect": true,
+  "pinTab": true,
+  "contentBoundaries": true,
+  "maxOutput": 50000,
+  "idleTimeout": "30m",
+  "colorScheme": "dark",
+  "screenshotQuality": 85,
+  "confirmActions": "upload,state_save,state_load,cookies_get,cookies_set,cookies_clear,storage_get,storage_set,storage_clear,evaluate,download"
+}

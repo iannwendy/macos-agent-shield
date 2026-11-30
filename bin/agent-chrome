@@ -1,0 +1,320 @@
+#!/bin/zsh
+set -euo pipefail
+umask 077
+
+export HOME="${HOME:-$(eval echo ~"$(id -un)")}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:$PATH"
+
+MAIN_CFG="$HOME/.agent-browser/main-chrome.json"
+KEY_FILE="$HOME/.agent-browser/.encryption-key"
+DEVTOOLS_PORT_FILE="$HOME/Library/Application Support/Google/Chrome/DevToolsActivePort"
+KEYCHAIN_SERVICE="agent-browser-vault"
+KEYCHAIN_ACCOUNT="${USER:-$(id -un)}"
+
+usage() {
+  cat <<'EOF'
+agent-chrome — Hardened bridge connecting agent-browser to your logged-in main Google Chrome
+
+Usage:
+  agent-chrome status [--json]      Check Chrome, DevToolsActivePort (IPv4/IPv6 + lsof), Keychain vault hash, config
+  agent-chrome setup                Open chrome://inspect/#remote-debugging in main Chrome (1-toggle enable)
+  agent-chrome vault-restore        Restore ~/.agent-browser/.encryption-key from macOS Keychain backup
+  agent-chrome close                Detach the main-chrome session (leaves your Chrome open)
+  agent-chrome <args...>            Run agent-browser attached to main Chrome (--auto-connect --pin-tab)
+
+Safety note:
+  Remote debugging exposes ALL open profiles in your main Google Chrome.
+  Sensitive RPC actions (upload, state_save/load, cookies_*, storage_*, evaluate, download) require
+  explicit confirmation. Run 'agent-chrome close' when finished.
+EOF
+}
+
+probe_chrome_cdp() {
+  /usr/bin/python3 - "$DEVTOOLS_PORT_FILE" <<'PY'
+import json, os, socket, subprocess, sys
+
+port_file = sys.argv[1]
+chrome_running = subprocess.run(["/usr/bin/pgrep", "-x", "Google Chrome"], capture_output=True).returncode == 0
+file_exists = os.path.isfile(port_file)
+active_port = ""
+ws_path = ""
+port_live = False
+owned_by_chrome = False
+
+if file_exists:
+    try:
+        with open(port_file, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+        if lines:
+            active_port = lines[0]
+        if len(lines) >= 2:
+            ws_path = lines[1]
+    except OSError:
+        pass
+
+ws_valid = ws_path.startswith("/devtools/browser/")
+if chrome_running and active_port.isdigit() and ws_valid:
+    p = int(active_port)
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, p), timeout=0.8):
+                port_live = True
+                break
+        except OSError:
+            pass
+    if port_live:
+        ls = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", f"-iTCP:{p}", "-sTCP:LISTEN"],
+            capture_output=True, text=True
+        )
+        if ls.returncode == 0 and "Google" in ls.stdout:
+            owned_by_chrome = True
+
+print(json.dumps({
+    "chromeRunning": chrome_running,
+    "devToolsPortFile": file_exists,
+    "activePort": active_port if active_port.isdigit() else "",
+    "wsPathValid": ws_valid,
+    "portReachable": bool(port_live and owned_by_chrome),
+    "ownedByChrome": owned_by_chrome,
+}))
+PY
+}
+
+check_vault_state() {
+  /usr/bin/python3 - "$KEY_FILE" "$KEYCHAIN_SERVICE" "$KEYCHAIN_ACCOUNT" <<'PY'
+import hashlib, json, os, subprocess, sys
+
+key_file, svc, acct = sys.argv[1], sys.argv[2], sys.argv[3]
+file_ok = os.path.isfile(key_file)
+file_hash = None
+if file_ok:
+    try:
+        with open(key_file, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+        if len(val) == 64:
+            file_hash = hashlib.sha256(val.encode("utf-8")).hexdigest()
+        else:
+            file_ok = False
+    except OSError:
+        file_ok = False
+
+kc = subprocess.run(
+    ["/usr/bin/security", "find-generic-password", "-s", svc, "-a", acct, "-w"],
+    capture_output=True, text=True
+)
+kc_ok = kc.returncode == 0 and len(kc.stdout.strip()) == 64
+kc_hash = hashlib.sha256(kc.stdout.strip().encode("utf-8")).hexdigest() if kc_ok else None
+
+print(json.dumps({
+    "vaultKeyFile": file_ok,
+    "vaultKeychainBackup": kc_ok,
+    "vaultKeyMatch": bool(file_hash and kc_hash and file_hash == kc_hash),
+}))
+PY
+}
+
+cmd_vault_restore() {
+  local kc_val=""
+  kc_val="$(/usr/bin/security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null | tr -d '[:space:]')" || true
+  if [ "${#kc_val}" -ne 64 ]; then
+    echo "Error: No valid 64-hex Keychain backup found (service=$KEYCHAIN_SERVICE, account=$KEYCHAIN_ACCOUNT)." >&2
+    exit 1
+  fi
+  mkdir -p "$HOME/.agent-browser/auth"
+  chmod 700 "$HOME/.agent-browser" "$HOME/.agent-browser/auth"
+  printf '%s' "$kc_val" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+  unset kc_val
+  echo "Restored $KEY_FILE (0600) from macOS Keychain backup."
+}
+
+cmd_status() {
+  local json_mode=0
+  for arg in "$@"; do
+    [ "$arg" = "--json" ] && json_mode=1
+  done
+
+  local cdp_json vault_json cfg_ok
+  cdp_json="$(probe_chrome_cdp)"
+  vault_json="$(check_vault_state)"
+  cfg_ok=$([ -f "$MAIN_CFG" ] && echo "true" || echo "false")
+
+  /usr/bin/python3 - "$cdp_json" "$vault_json" "$cfg_ok" "$json_mode" "$KEY_FILE" "$KEYCHAIN_SERVICE" "$MAIN_CFG" <<'PY'
+import json, sys
+cdp = json.loads(sys.argv[1])
+vault = json.loads(sys.argv[2])
+cfg_ok = sys.argv[3] == "true"
+json_mode = sys.argv[4] == "1"
+key_file, svc, main_cfg = sys.argv[5], sys.argv[6], sys.argv[7]
+
+merged = {**cdp, **vault, "configPresent": cfg_ok}
+if json_mode:
+    print(json.dumps(merged))
+    sys.exit(0)
+
+port_note = f" (127.0.0.1/::1:{merged['activePort']})" if merged["activePort"] and merged["portReachable"] else ""
+print(f"Google Chrome running : {str(merged['chromeRunning']).lower()}")
+print(f"Remote debugging ready: {str(merged['portReachable']).lower()}{port_note}")
+print(f"Auth Vault key file   : {str(merged['vaultKeyFile']).lower()} ({key_file})")
+print(f"Auth Vault Keychain   : {str(merged['vaultKeychainBackup']).lower()} (service={svc}, match={str(merged['vaultKeyMatch']).lower()})")
+print(f"Main Chrome config    : {str(merged['configPresent']).lower()} ({main_cfg})")
+if not merged["vaultKeyFile"] and merged["vaultKeychainBackup"]:
+    print("\nWarning: .encryption-key is missing! Run 'agent-chrome vault-restore' before running agent-browser so your Keychain key is restored instead of regenerated.")
+if not merged["portReachable"]:
+    print("\nAction needed (one-time per Chrome launch):")
+    print("  Run 'agent-chrome setup' (opens chrome://inspect/#remote-debugging in Google Chrome)")
+    print("  and enable 'Allow remote debugging for this browser instance'.")
+PY
+}
+
+cmd_setup() {
+  if ! /usr/bin/osascript \
+      -e 'tell application "Google Chrome" to activate' \
+      -e 'tell application "Google Chrome" to open location "chrome://inspect/#remote-debugging"' >/dev/null 2>&1; then
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "chrome://inspect/#remote-debugging" >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+  fi
+  cat <<'EOF'
+Opened chrome://inspect/#remote-debugging in Google Chrome.
+1. Enable "Allow remote debugging for this browser instance" (1 checkbox).
+   Note: This covers all profiles open in Chrome.
+2. Run 'agent-chrome status' to verify, then approve Chrome's 1-time prompt on first connect.
+3. Run 'agent-chrome close' when finished.
+EOF
+}
+
+if [ $# -eq 0 ]; then
+  usage
+  exit 0
+fi
+
+# Parse CLI args properly so leading global flags (e.g. `agent-chrome --json status`,
+# `agent-chrome --session work close`, `agent-chrome --cdp 9222 tab`) work accurately.
+PARSED_META="$(/usr/bin/python3 - "$@" <<'PY'
+import json, sys
+
+args = sys.argv[1:]
+VALUE_FLAGS = {
+    "--session", "--cdp", "--config", "--profile", "--state", "--proxy", "--proxy-bypass",
+    "--args", "--user-agent", "--provider", "-p", "--device", "--color-scheme",
+    "--download-path", "--max-output", "--action-policy", "--confirm-actions", "--engine",
+    "--screenshot-dir", "--screenshot-quality", "--screenshot-format", "--idle-timeout",
+    "--model", "--headers", "--cdp-headers", "--executable-path", "--extension",
+    "--init-script", "--ca-cert", "--namespace", "--restore", "--restore-save",
+    "--restore-check-url", "--restore-check-text", "--restore-check-fn", "--name", "-n",
+}
+
+has_session = False
+has_explicit_target = False
+wants_help = False
+wants_version = False
+subcmd = ""
+
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--":
+        if i + 1 < len(args) and not subcmd:
+            subcmd = args[i + 1]
+        break
+    if a in ("-h", "--help"):
+        wants_help = True
+        i += 1
+        continue
+    if a in ("-V", "--version"):
+        wants_version = True
+        i += 1
+        continue
+    if a == "--session" or a.startswith("--session="):
+        has_session = True
+    if a in ("--cdp", "--no-auto-connect", "--provider", "-p") or a.startswith(("--cdp=", "--provider=")):
+        has_explicit_target = True
+    if a == "--auto-connect" and i + 1 < len(args) and args[i + 1].lower() in ("false", "0", "no"):
+        has_explicit_target = True
+    if a in VALUE_FLAGS and "=" not in a:
+        i += 2
+        continue
+    if a.startswith("-"):
+        i += 1
+        continue
+    if not subcmd:
+        subcmd = a
+    i += 1
+
+print(json.dumps({
+    "subcmd": subcmd,
+    "hasSession": has_session,
+    "hasExplicitTarget": has_explicit_target,
+    "wantsHelp": wants_help,
+    "wantsVersion": wants_version,
+}))
+PY
+)"
+
+SUBCMD="$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["subcmd"])' "$PARSED_META")"
+HAS_SESSION="$(/usr/bin/python3 -c 'import json,sys; print(1 if json.loads(sys.argv[1])["hasSession"] else 0)' "$PARSED_META")"
+HAS_TARGET="$(/usr/bin/python3 -c 'import json,sys; print(1 if json.loads(sys.argv[1])["hasExplicitTarget"] else 0)' "$PARSED_META")"
+WANTS_HELP="$(/usr/bin/python3 -c 'import json,sys; print(1 if json.loads(sys.argv[1])["wantsHelp"] else 0)' "$PARSED_META")"
+WANTS_VER="$(/usr/bin/python3 -c 'import json,sys; print(1 if json.loads(sys.argv[1])["wantsVersion"] else 0)' "$PARSED_META")"
+
+if [ "$WANTS_HELP" -eq 1 ] && [ -z "$SUBCMD" ]; then
+  usage
+  exit 0
+fi
+if [ "$WANTS_VER" -eq 1 ] && [ -z "$SUBCMD" ]; then
+  exec agent-browser --version
+fi
+
+case "$SUBCMD" in
+  status)
+    cmd_status "$@"
+    exit 0
+    ;;
+  setup)
+    cmd_setup
+    exit 0
+    ;;
+  vault-restore)
+    cmd_vault_restore
+    exit 0
+    ;;
+esac
+
+if [ ! -f "$MAIN_CFG" ]; then
+  echo "Error: missing $MAIN_CFG" >&2
+  exit 1
+fi
+
+# Prevent silent key regeneration if .encryption-key was removed while Keychain backup exists
+if [ ! -f "$KEY_FILE" ] && /usr/bin/security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" >/dev/null 2>&1; then
+  cmd_vault_restore >&2
+fi
+
+# Non-CDP / offline / lifecycle commands bypass DevToolsActivePort preflight
+NEEDS_PREFLIGHT=1
+if [ "$HAS_TARGET" -eq 1 ] || [ "$WANTS_HELP" -eq 1 ]; then
+  NEEDS_PREFLIGHT=0
+fi
+case "$SUBCMD" in
+  close|confirm|deny|session|profiles|doctor|auth|skills|plugin)
+    NEEDS_PREFLIGHT=0
+    ;;
+esac
+
+if [ "$NEEDS_PREFLIGHT" -eq 1 ]; then
+  PORT_READY="$(probe_chrome_cdp | /usr/bin/python3 -c 'import json,sys; print(1 if json.load(sys.stdin)["portReachable"] else 0)')"
+  if [ "$PORT_READY" -ne 1 ]; then
+    echo "Main Chrome remote debugging is not active yet." >&2
+    echo "Run 'agent-chrome setup' (opens chrome://inspect/#remote-debugging in Google Chrome) and enable 'Allow remote debugging for this browser instance'." >&2
+    exit 2
+  fi
+fi
+
+# Always pin to dedicated 'main-chrome' session unless caller explicitly passed --session on CLI
+SESSION_ARGS=()
+if [ "$HAS_SESSION" -eq 0 ]; then
+  SESSION_ARGS=(--session main-chrome)
+fi
+
+exec env -u AGENT_BROWSER_SESSION agent-browser --config "$MAIN_CFG" "${SESSION_ARGS[@]}" "$@"
