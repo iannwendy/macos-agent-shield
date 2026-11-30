@@ -1,0 +1,316 @@
+#!/usr/bin/python3
+"""
+mac-snapshot — Instant zero-sudo APFS local rollback point manager (via `tmutil`).
+
+Creates <1s copy-on-write APFS local snapshots before risky system updates/cleanups
+and prunes ONLY snapshots created and tracked by this utility.
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(HOME, ".local", "share", "mac-snapshot")
+HISTORY_FILE = os.path.join(STATE_DIR, "history.jsonl")
+LOCK_FILE = os.path.join(STATE_DIR, "mac-snapshot.lock")
+LOW_DISK_WARN_GB = 20.0
+
+
+def run_tmutil(args, timeout=30):
+    try:
+        return subprocess.run(
+            ["/usr/bin/tmutil"] + args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"tmutil timeout after {timeout}s")
+
+
+def list_live_snapshots():
+    """Return sorted snapshot date strings, or None on tmutil error (never falsely empty)."""
+    res = run_tmutil(["listlocalsnapshots", "/"])
+    if res.returncode != 0:
+        return None
+    dates = []
+    for ln in res.stdout.splitlines():
+        m = re.search(r"com\.apple\.TimeMachine\.(\d{4}-\d{2}-\d{2}-\d{6})\.local", ln)
+        if m:
+            dates.append(m.group(1))
+    return sorted(dates)
+
+
+def parse_snap_dt_aware(date_str, history_rec=None):
+    """Prefer tz-aware ISO `createdAt` from history (DST-safe), fallback to local timezone."""
+    if isinstance(history_rec, dict) and history_rec.get("createdAt"):
+        try:
+            return datetime.datetime.fromisoformat(history_rec["createdAt"])
+        except ValueError:
+            pass
+    try:
+        naive = datetime.datetime.strptime(date_str, "%Y-%m-%d-%H%M%S")
+        local_tz = datetime.datetime.now().astimezone().tzinfo
+        return naive.replace(tzinfo=local_tz)
+    except ValueError:
+        return None
+
+
+def acquire_lock():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    fh = os.fdopen(fd, "r+")
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    return fh
+
+
+def load_history():
+    records = []
+    if not os.path.isfile(HISTORY_FILE):
+        return records
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    records.append(json.loads(ln))
+                except Exception:
+                    pass
+    except OSError:
+        pass
+    return records
+
+
+def save_history(records):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".history.", suffix=".tmp", dir=STATE_DIR)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, HISTORY_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def get_free_gb():
+    try:
+        return round(shutil.disk_usage("/").free / (1024 ** 3), 1)
+    except OSError:
+        return None
+
+
+def cmd_create(args):
+    if not args.no_prune and args.keep < 1:
+        err = "--keep must be >= 1 (or pass --no-prune to keep unlimited snapshots)."
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}))
+        else:
+            print(f"Error: {err}", file=sys.stderr)
+        return 2
+
+    lock_fh = acquire_lock()
+    try:
+        live = list_live_snapshots()
+        history = load_history()
+        by_date = {r.get("date"): r for r in history if r.get("date")}
+        now_aware = datetime.datetime.now().astimezone()
+        free_gb = get_free_gb()
+        low_disk_warn = (
+            f"Low free disk space ({free_gb} GB); macOS may purge local APFS snapshots early."
+            if (free_gb is not None and free_gb < LOW_DISK_WARN_GB)
+            else None
+        )
+
+        if args.min_interval_hours > 0 and live:
+            latest_dt = parse_snap_dt_aware(live[-1], by_date.get(live[-1]))
+            if latest_dt is not None:
+                age_hours = (now_aware - latest_dt).total_seconds() / 3600.0
+                if age_hours < args.min_interval_hours:
+                    msg = {
+                        "ok": True,
+                        "action": "skipped_recent",
+                        "latest": live[-1],
+                        "ageHours": round(max(0.0, age_hours), 2),
+                        "freeGb": free_gb,
+                    }
+                    if low_disk_warn:
+                        msg["warning"] = low_disk_warn
+                    if args.json:
+                        print(json.dumps(msg))
+                    else:
+                        print(f"Recent APFS snapshot already exists ({live[-1]}, {max(0.0, age_hours):.1f}h old); skipping.")
+                    return 0
+
+        res = run_tmutil(["localsnapshot"])
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip() or f"tmutil exited {res.returncode}"
+            if args.json:
+                print(json.dumps({"ok": False, "error": err}))
+            else:
+                print(f"Failed to create APFS snapshot: {err}", file=sys.stderr)
+            return 1
+
+        m = re.search(r"(\d{4}-\d{2}-\d{2}-\d{6})", res.stdout)
+        snap_date = m.group(1) if m else now_aware.strftime("%Y-%m-%d-%H%M%S")
+        by_date[snap_date] = {
+            "date": snap_date,
+            "reason": args.reason or "manual",
+            "createdAt": now_aware.isoformat(timespec="seconds"),
+        }
+
+        pruned = []
+        live_after = list_live_snapshots()
+        if not args.no_prune and live_after is not None:
+            tracked_live = [d for d in live_after if d in by_date]
+            if len(tracked_live) > args.keep:
+                for d in tracked_live[:-args.keep]:
+                    dres = run_tmutil(["deletelocalsnapshots", d])
+                    if dres.returncode == 0:
+                        pruned.append(d)
+                        by_date.pop(d, None)
+
+        # Only filter out disappeared snapshots when tmutil list actually succeeded
+        live_final = list_live_snapshots()
+        if live_final is not None:
+            live_set = set(live_final)
+            kept_records = [by_date[d] for d in sorted(by_date) if d in live_set or d == snap_date]
+        else:
+            kept_records = [by_date[d] for d in sorted(by_date)]
+        save_history(kept_records)
+
+        out = {
+            "ok": True,
+            "action": "created",
+            "date": snap_date,
+            "reason": args.reason or "manual",
+            "pruned": pruned,
+            "freeGb": free_gb,
+        }
+        if low_disk_warn:
+            out["warning"] = low_disk_warn
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(f"Created APFS local snapshot: {snap_date} (reason: {args.reason or 'manual'})")
+            if pruned:
+                print(f"Pruned {len(pruned)} old mac-snapshot(s): {', '.join(pruned)}")
+            if low_disk_warn:
+                print(f"Warning: {low_disk_warn}", file=sys.stderr)
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+        except Exception:
+            pass
+
+
+def cmd_list(args):
+    live = list_live_snapshots()
+    if live is None:
+        err = "Failed to list APFS local snapshots via tmutil."
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}))
+        else:
+            print(f"Error: {err}", file=sys.stderr)
+        return 1
+    by_date = {r.get("date"): r for r in load_history() if r.get("date")}
+    items = [
+        {"date": d, "reason": (by_date.get(d) or {}).get("reason", "(external/TimeMachine)")}
+        for d in live
+    ]
+    if args.json:
+        print(json.dumps({"ok": True, "count": len(items), "snapshots": items}, indent=2))
+    else:
+        if not items:
+            print("No APFS local snapshots on /.")
+        else:
+            for it in items:
+                print(f"  {it['date']}  —  {it['reason']}")
+    return 0
+
+
+def cmd_status(args):
+    live = list_live_snapshots()
+    if live is None:
+        err = "Failed to query APFS local snapshots via tmutil."
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}))
+        else:
+            print(f"Error: {err}", file=sys.stderr)
+        return 1
+    by_date = {r.get("date"): r for r in load_history() if r.get("date")}
+    latest = live[-1] if live else None
+    age_h = None
+    if latest:
+        dt = parse_snap_dt_aware(latest, by_date.get(latest))
+        if dt is not None:
+            age_h = round(max(0.0, (datetime.datetime.now().astimezone() - dt).total_seconds() / 3600.0), 2)
+    free_gb = get_free_gb()
+    out = {"ok": True, "count": len(live), "latest": latest, "ageHours": age_h, "freeGb": free_gb}
+    if args.json:
+        print(json.dumps(out))
+    else:
+        age_txt = f", {age_h}h ago" if age_h is not None else ""
+        print(f"APFS local snapshots on /: {len(live)} (latest: {latest or 'none'}{age_txt}; free: {free_gb} GB)")
+    return 0
+
+
+def cmd_guide(_args):
+    print(
+        "How to roll back to an APFS local snapshot on Apple Silicon Mac:\n"
+        "  1. Shut down Mac, then press & hold Power button until 'Loading startup options' appears.\n"
+        "  2. Click Options -> Continue -> Open Time Machine System Recovery (Restore from Time Machine).\n"
+        "  3. Select your internal disk (Macintosh HD) -> pick the snapshot timestamp from `mac-snapshot list`.\n"
+        "  4. Restore takes ~1-2 minutes (copy-on-write APFS rollback).\n"
+        "IMPORTANT: APFS snapshot rollback reverts the ENTIRE Data volume (all files & git commits since\n"
+        "that snapshot), and macOS auto-purges local snapshots after ~24h or under disk pressure."
+    )
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="mac-snapshot", description="Instant zero-sudo APFS local snapshot manager")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("create", help="Create a new APFS local snapshot")
+    pc.add_argument("--reason", default="manual", help="Short label explaining why the snapshot was created")
+    pc.add_argument("--keep", type=int, default=7, help="Max mac-snapshot-tracked local snapshots to keep (>=1, default: 7)")
+    pc.add_argument("--no-prune", action="store_true", help="Do not prune older mac-snapshot-tracked snapshots")
+    pc.add_argument("--min-interval-hours", type=float, default=0.0, help="Skip if latest snapshot is newer than N hours")
+    pc.add_argument("--json", action="store_true")
+    pc.set_defaults(func=cmd_create)
+
+    pl = sub.add_parser("list", help="List active APFS local snapshots on /")
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(func=cmd_list)
+
+    ps = sub.add_parser("status", help="Show snapshot count and latest age")
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_status)
+
+    pg = sub.add_parser("guide", help="Print APFS Recovery rollback instructions")
+    pg.set_defaults(func=cmd_guide)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
